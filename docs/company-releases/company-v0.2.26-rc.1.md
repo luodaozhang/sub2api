@@ -33,4 +33,3 @@ Rollback to current v0.2.22 company image is schema-compatible with this additiv
 Candidate frozen before six suites. Machine-readable results recorded separately in company-v0.2.26-rc.1.tests.tsv only after all actual exit codes are zero: backend_service, migration_repository (including unit-tag migration contracts), integration_migrations with real PostgreSQL/Redis and CI=true, frontend_tests, frontend_typecheck, git_diff_check. Build gate checks commands, summaries, hashes and tested commit.
 
 Post-deploy: validate column numeric precision/scale, validated named CHECK, unchanged old pricing fields and moderation setting hash; assert NULL rollback guard; health/database read, migration_count=305, exact image/source/version, unchanged PostgreSQL/Redis IDs/start times, original service endpoints/routes. Account update must preserve credentials and all existing mappings; admin API and database readback. No billable synthetic request.
-
