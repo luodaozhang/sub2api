@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"io"
 	"net/http"
 	"net/url"
@@ -368,6 +369,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
+	var trafficCause int
+	trafficTried := false
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
@@ -383,7 +386,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		upstreamStart := time.Now()
+
+		if trafficTried {
+			providertraffic.Retry(upstreamReq.Context(), account.ID, trafficCause)
+		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		trafficCause, trafficTried = 0, true
+		if resp != nil {
+			trafficCause = resp.StatusCode
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to

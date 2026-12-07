@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"net/http"
 	"strconv"
 	"strings"
@@ -247,6 +248,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					return
 				}
 				switchCount++
+				providertraffic.Retry(c.Request.Context(), account.ID, failoverErr.StatusCode)
 				switchFields := appendUpstreamRetryAfterField([]zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.Int("upstream_status", failoverErr.StatusCode),

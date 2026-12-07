@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"io"
 	"net/http"
 	"strings"
@@ -442,6 +443,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
 	// treating the 400 as a hard failure / failover trigger.
 	var resp *http.Response
+	var trafficCause int
+	trafficTried := false
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if account.Platform != PlatformGrok {
@@ -454,7 +457,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				return nil, fmt.Errorf("build grok retry request: %w", err)
 			}
 		}
+
+		if trafficTried {
+			providertraffic.Retry(upstreamReq.Context(), account.ID, trafficCause)
+		}
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		trafficCause, trafficTried = 0, true
+		if resp != nil {
+			trafficCause = resp.StatusCode
+		}
 		if err != nil {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}

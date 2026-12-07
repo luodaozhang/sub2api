@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"io"
 	"net/http"
 	"net/url"
@@ -140,6 +141,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		opts.HTTPClient = proxyClient
 	}
 
+	opts.HTTPClient = providertraffic.WebSocketClient(opts.HTTPClient)
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {
 		status := 0

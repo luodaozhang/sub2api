@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"flag"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"log"
 	"net/http"
 	"os"
@@ -153,6 +154,8 @@ func runMainServer() {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
 	defer app.Cleanup()
+	stopTraffic := providertraffic.Start(cfg.Database.DSN())
+	defer stopTraffic()
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
