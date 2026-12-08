@@ -3,8 +3,6 @@ package service
 import (
 	"context"
 	"sync"
-
-	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 )
 
 func startProviderTurn(ctx context.Context, ws any, account int64, turn int) func(bool) {
