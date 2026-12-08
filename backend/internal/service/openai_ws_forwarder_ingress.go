@@ -1126,7 +1126,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	var rejectedFieldRetryState *openAIResponsesRejectedFieldRetryState
-	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
+	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (_ *OpenAIForwardResult, trafficErr error) {
 		responseModelObserver := &upstreamResponseModelObserver{}
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
@@ -1145,6 +1145,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if converted {
 				upstreamPayload = listPayload
 			}
+		}
+		if lease.conn != nil {
+			endTraffic := startProviderTurn(ctx, lease.conn.ws, account.ID, turn)
+			defer func() { endTraffic(trafficErr != nil) }()
 		}
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(

@@ -14,6 +14,7 @@ import (
 
 type contextKey struct{}
 type request struct {
+	stream                     wsState
 	r                          *recorder
 	user                       int64
 	id, session, route, client string
@@ -109,6 +110,10 @@ func (v *request) open(ctx context.Context, account int64, encoding string, redi
 	v.mu.Lock()
 	v.number++
 	meta := metadata{Account: account, Model: strings.Clone(model), Number: v.number, Session: v.session, Route: v.route, UpEncoding: encoding}
+	if encoding == "ws_frame_stream" {
+		meta.Protocol = encoding
+		m.upClosed = true
+	}
 	if redirect {
 		meta.Retry = "redirect"
 	} else if v.pending {
@@ -152,7 +157,7 @@ func (m *meter) flushLocked() {
 		return
 	}
 	kind := "second"
-	if m.ws {
+	if m.ws || m.info.Protocol == "ws_frame_stream" {
 		kind = "ws_second"
 	}
 	m.r.emit(event{Kind: kind, At: m.second * 1000, User: m.user, Request: m.req, Attempt: m.id, Up: m.bytes[0], Down: m.bytes[1], Decoded: m.bytes[2]})

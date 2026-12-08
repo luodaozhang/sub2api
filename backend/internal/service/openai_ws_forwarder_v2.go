@@ -342,6 +342,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return nil, err
 	}
 
+	if lease.conn != nil {
+		endTraffic := startProviderTurn(ctx, lease.conn.ws, account.ID, 1)
+		defer func() { endTraffic(!cleanExit) }()
+	}
 	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(

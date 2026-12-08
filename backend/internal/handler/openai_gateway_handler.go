@@ -3834,6 +3834,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
 					return
 				}
+				providertraffic.RetryWS(wsAttemptCtx, failoverErr.StatusCode)
 				wsAttemptMessage = nextAttemptMessage
 				if retryCurrentTurn {
 					previousResponseID = ""

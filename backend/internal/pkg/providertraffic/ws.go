@@ -8,7 +8,8 @@ import (
 
 // Count the post-TLS upgraded byte stream. A pooled connection may cross
 // users, so never transfer the identity of its original dialer to later turns.
-func WebSocketClient(client *http.Client) *http.Client {
+func WebSocketClient(client *http.Client) *http.Client { return wrapWebSocket(client, nil) }
+func wrapWebSocket(client *http.Client, s *Socket) *http.Client {
 	r := current.Load()
 	if r == nil {
 		return client
@@ -21,11 +22,12 @@ func WebSocketClient(client *http.Client) *http.Client {
 	if rt == nil {
 		rt = http.DefaultTransport
 	}
-	c.Transport = upgrade{rt, r}
+	c.Transport = upgrade{base: rt, r: r, s: s}
 	return &c
 }
 
 type upgrade struct {
+	s    *Socket
 	base http.RoundTripper
 	r    *recorder
 }
@@ -40,7 +42,7 @@ func (t upgrade) RoundTrip(req *http.Request) (*http.Response, error) {
 				m.upClosed = true
 				m.info.Protocol = "ws_frame_stream"
 				t.r.active.Store(m, true)
-				resp.Body = &frames{ReadWriteCloser: rw, m: m}
+				resp.Body = &frames{ReadWriteCloser: rw, m: m, s: t.s}
 			}
 		}
 	}
@@ -51,16 +53,17 @@ type frames struct {
 	io.ReadWriteCloser
 	m    *meter
 	once sync.Once
+	s    *Socket
 }
 
 func (f *frames) Read(b []byte) (int, error) {
 	n, e := f.ReadWriteCloser.Read(b)
-	f.m.add(1, n)
+	f.s.record(f.m, 1, n)
 	return n, e
 }
 func (f *frames) Write(b []byte) (int, error) {
 	n, e := f.ReadWriteCloser.Write(b)
-	f.m.add(0, n)
+	f.s.record(f.m, 0, n)
 	return n, e
 }
 func (f *frames) Close() error {

@@ -141,7 +141,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		opts.HTTPClient = proxyClient
 	}
 
-	opts.HTTPClient = providertraffic.WebSocketClient(opts.HTTPClient)
+	opts.HTTPClient, wrapped.traffic = providertraffic.DialClient(opts.HTTPClient)
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {
 		status := 0
@@ -291,6 +291,7 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
+	traffic       *providertraffic.Socket
 	conn          *coderws.Conn
 	upstreamPings atomic.Int64
 }
