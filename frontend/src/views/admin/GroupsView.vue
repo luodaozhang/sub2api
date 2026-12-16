@@ -1843,6 +1843,33 @@
             </div>
             <Toggle v-model="createForm.require_privacy_set" />
           </div>
+
+          <!-- codex_strict_session_routing_enabled toggle (OpenAI only) -->
+          <div
+            v-if="createForm.platform === 'openai'"
+            class="flex items-center justify-between"
+          >
+            <div class="pr-4">
+              <label class="text-sm text-gray-600 dark:text-gray-400">
+                {{ t("admin.groups.accountFilters.codexStrictSessionRouting") }}
+              </label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.codex_strict_session_routing_enabled
+                    ? t(
+                        "admin.groups.accountFilters.codexStrictSessionRoutingEnabled",
+                      )
+                    : t(
+                        "admin.groups.accountFilters.codexStrictSessionRoutingDisabled",
+                      )
+                }}
+              </p>
+            </div>
+            <Toggle
+              v-model="createForm.codex_strict_session_routing_enabled"
+              data-testid="create-group-codex-strict-toggle"
+            />
+          </div>
         </div>
 
         <!-- 无效请求兜底（仅 anthropic/antigravity 平台，且非订阅分组） -->
@@ -3448,6 +3475,33 @@
             </div>
             <Toggle v-model="editForm.require_privacy_set" />
           </div>
+
+          <!-- codex_strict_session_routing_enabled toggle (OpenAI only) -->
+          <div
+            v-if="editForm.platform === 'openai'"
+            class="flex items-center justify-between"
+          >
+            <div class="pr-4">
+              <label class="text-sm text-gray-600 dark:text-gray-400">
+                {{ t("admin.groups.accountFilters.codexStrictSessionRouting") }}
+              </label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.codex_strict_session_routing_enabled
+                    ? t(
+                        "admin.groups.accountFilters.codexStrictSessionRoutingEnabled",
+                      )
+                    : t(
+                        "admin.groups.accountFilters.codexStrictSessionRoutingDisabled",
+                      )
+                }}
+              </p>
+            </div>
+            <Toggle
+              v-model="editForm.codex_strict_session_routing_enabled"
+              data-testid="edit-group-codex-strict-toggle"
+            />
+          </div>
         </div>
 
         <!-- 无效请求兜底（仅 anthropic/antigravity 平台，且非订阅分组） -->
@@ -4936,6 +4990,7 @@ const createForm = reactive({
   // 账号过滤控制（OpenAI/Antigravity 平台）
   require_oauth_only: false,
   require_privacy_set: false,
+  codex_strict_session_routing_enabled: false,
   // 模型路由开关
   model_routing_enabled: false,
   // 支持的模型系列（仅 antigravity 平台）
@@ -5305,6 +5360,7 @@ const editForm = reactive({
   // 账号过滤控制（OpenAI/Antigravity 平台）
   require_oauth_only: false,
   require_privacy_set: false,
+  codex_strict_session_routing_enabled: false,
   // 模型路由开关
   model_routing_enabled: false,
   // 支持的模型系列（仅 antigravity 平台）
@@ -5769,6 +5825,7 @@ const closeCreateModal = () => {
   createForm.allow_live = false;
   createForm.require_oauth_only = false;
   createForm.require_privacy_set = false;
+  createForm.codex_strict_session_routing_enabled = false;
   createForm.supported_model_scopes = ["claude", "gemini_text", "gemini_image"];
   createForm.mcp_xml_inject = true;
   createForm.copy_accounts_from_group_ids = [];
@@ -5904,6 +5961,9 @@ const handleCreateGroup = async () => {
       model_allowlist: buildModelAllowlistConfig(createModelAllowlistState),
       // 创建时固定账号 manifest 固定发送关闭状态（后端创建路径禁止开启）
       codex_models_manifest_config: createCodexManifestDefaults(),
+      codex_strict_session_routing_enabled:
+        createForm.platform === "openai" &&
+        createForm.codex_strict_session_routing_enabled,
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         createForm.platform,
         createForm.supported_model_scopes,
@@ -6084,6 +6144,9 @@ const handleEdit = async (group: AdminGroup) => {
     messagesDispatchFormState.exact_model_mappings;
   editForm.require_oauth_only = group.require_oauth_only ?? false;
   editForm.require_privacy_set = group.require_privacy_set ?? false;
+  editForm.codex_strict_session_routing_enabled =
+    group.platform === "openai" &&
+    (group.codex_strict_session_routing_enabled ?? false);
   editForm.model_routing_enabled = group.model_routing_enabled || false;
   editForm.supported_model_scopes = group.supported_model_scopes || [
     "claude",
@@ -6174,6 +6237,7 @@ const closeEditModal = () => {
   editForm.audio_stt_price_per_hour = null;
   resetMessagesDispatchFormState(editForm);
   editForm.allow_live = false;
+  editForm.codex_strict_session_routing_enabled = false;
   resetModelAllowlistState(editModelAllowlistState);
   editCodexManifestConfig.value = createCodexManifestDefaults();
   editCodexManifestAccountNames.value = {};
@@ -6269,6 +6333,9 @@ const handleUpdateGroup = async () => {
               keep_hidden_auto_modes: editCodexManifestConfig.value.keep_hidden_auto_modes ?? false,
             }
           : createCodexManifestDefaults(),
+      codex_strict_session_routing_enabled:
+        editForm.platform === "openai" &&
+        editForm.codex_strict_session_routing_enabled,
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         editForm.platform,
         editForm.supported_model_scopes,
@@ -6696,6 +6763,9 @@ watch(
       createForm.require_oauth_only = false;
       createForm.require_privacy_set = false;
     }
+    if (newVal !== "openai") {
+      createForm.codex_strict_session_routing_enabled = false;
+    }
     createForm.allow_image_generation = defaultAllowImageGenerationForPlatform(newVal);
     resetDisabledBatchImagePricing(createForm);
     resetModelAllowlistState(createModelAllowlistState);
@@ -6753,6 +6823,9 @@ watch(
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       editForm.require_oauth_only = false;
       editForm.require_privacy_set = false;
+    }
+    if (newVal !== "openai") {
+      editForm.codex_strict_session_routing_enabled = false;
     }
     resetDisabledBatchImagePricing(editForm);
     if (editingGroup.value) {

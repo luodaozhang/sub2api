@@ -2408,6 +2408,22 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	decision := OpenAIAccountScheduleDecision{}
+	if pinnedAccountID, strictPinned := OpenAICodexStrictPinnedAccountFromContext(ctx); strictPinned && platform == PlatformOpenAI {
+		return s.selectStrictPinnedOpenAIAccount(
+			ctx,
+			groupID,
+			platform,
+			previousResponseID,
+			sessionHash,
+			pinnedAccountID,
+			requestedModel,
+			excludedIDs,
+			requiredTransport,
+			requiredCapability,
+			requiredImageCapability,
+			requireCompact,
+		)
+	}
 	preserveStickyBinding := preserveOpenAIGuardianParentBinding(ctx, sessionHash) || openAIImageSizeSpilloverPass(ctx)
 	guardianParentAccountID := int64(0)
 	if strings.TrimSpace(previousResponseID) == "" {

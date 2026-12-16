@@ -247,7 +247,8 @@ type CreateGroupRequest struct {
 	MessagesDispatchModelConfig service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelAllowlist              service.GroupModelAllowlist               `json:"model_allowlist"`
 	// 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
-	CodexModelsManifestConfig service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	CodexModelsManifestConfig        service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	CodexStrictSessionRoutingEnabled bool                                   `json:"codex_strict_session_routing_enabled"`
 	// 分组 RPM 上限（0 = 不限制）
 	RPMLimit int `json:"rpm_limit"`
 	// Anthropic/OpenAI 请求推理强度上限，空字符串表示不限制。
@@ -325,7 +326,8 @@ type UpdateGroupRequest struct {
 	MessagesDispatchModelConfig *service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelAllowlist              *service.GroupModelAllowlist               `json:"model_allowlist"`
 	// 固定账号 manifest 配置；nil 表示不修改。
-	CodexModelsManifestConfig *service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	CodexModelsManifestConfig        *service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	CodexStrictSessionRoutingEnabled *bool                                   `json:"codex_strict_session_routing_enabled"`
 	// 分组 RPM 上限（0 = 不限制）；nil 表示未提供不改动
 	RPMLimit *int `json:"rpm_limit"`
 	// Anthropic/OpenAI 请求推理强度上限；空字符串清除，nil 不修改。
@@ -399,6 +401,7 @@ func (h *GroupHandler) List(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.decorateAdminGroupsCodexStrict(c.Request.Context(), outGroups)
 	response.Paginated(c, outGroups, total, page, pageSize)
 }
 
@@ -586,6 +589,7 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.decorateAdminGroupsCodexStrict(c.Request.Context(), outGroups)
 	response.Success(c, outGroups)
 }
 
@@ -611,7 +615,9 @@ func (h *GroupHandler) GetByID(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	h.decorateAdminGroupCodexStrict(c.Request.Context(), out)
+	response.Success(c, out)
 }
 
 // GetGroupModelAllowlistCandidates handles getting candidate model IDs for the group model allowlist.
@@ -667,6 +673,9 @@ func (h *GroupHandler) Create(c *gin.Context) {
 	// 否则省略 platform 的请求会被误判成「平台不支持利润控制」。
 	if err := service.ValidateProfitControlConfig(service.NormalizeGroupPlatform(req.Platform), req.ProfitControlEnabled, float64ValueOrDefault(req.ProfitMinMargin, 0), float64ValueOrDefault(req.ProfitSafetyBuffer, 0)); err != nil {
 		response.BadRequest(c, err.Error())
+		return
+	}
+	if h.rejectCreateGroupCodexStrictIfUnavailable(c, &req) {
 		return
 	}
 
@@ -744,7 +753,11 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	if !h.applyCreateGroupCodexStrictPolicy(c, out, req.CodexStrictSessionRoutingEnabled) {
+		return
+	}
+	response.Success(c, out)
 }
 
 // Duplicate handles creating an inactive group copy with the source account bindings.
@@ -772,7 +785,9 @@ func (h *GroupHandler) Duplicate(c *gin.Context) {
 			if execErr != nil {
 				return nil, execErr
 			}
-			return dto.GroupFromServiceAdmin(group), nil
+			out := dto.GroupFromServiceAdmin(group)
+			h.copyDuplicateGroupCodexStrictPolicy(ctx, groupID, out)
+			return out, nil
 		},
 	)
 	if err != nil {
@@ -783,7 +798,9 @@ func (h *GroupHandler) Duplicate(c *gin.Context) {
 				slog.Warn("group_duplicate_recovery_failed", "group_id", groupID, "actor_scope", actorScope, "reason", reason, "error", recoverErr)
 			} else if recovered != nil {
 				c.Header("X-Idempotency-Recovered", "true")
-				response.Success(c, dto.GroupFromServiceAdmin(recovered))
+				out := dto.GroupFromServiceAdmin(recovered)
+				h.decorateAdminGroupCodexStrict(c.Request.Context(), out)
+				response.Success(c, out)
 				return
 			}
 		}
@@ -816,6 +833,9 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	}
 	if h.isSimpleMode() {
 		sanitizeUpdateGroupRequestForSimpleMode(&req)
+	}
+	if h.rejectUpdateGroupCodexStrictIfUnavailable(c, &req) {
+		return
 	}
 
 	group, err := h.adminService.UpdateGroup(c.Request.Context(), groupID, &service.UpdateGroupInput{
@@ -893,7 +913,11 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	if !h.applyUpdateGroupCodexStrictPolicy(c, out, &req) {
+		return
+	}
+	response.Success(c, out)
 }
 
 // Delete handles deleting a group
@@ -917,6 +941,7 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	h.cleanupDeletedGroupCodexStrictPolicy(c.Request.Context(), groupID)
 
 	response.Success(c, gin.H{"message": "Group deleted successfully"})
 }

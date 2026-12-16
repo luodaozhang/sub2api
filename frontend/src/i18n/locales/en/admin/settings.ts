@@ -1312,6 +1312,8 @@ export default {
         oauthRateInvalid: 'The OAuth scheduling reference rate must be a non-negative number, or blank to use account rates.',
         stickyWeightedTitle: 'Sticky weighting',
         stickyWeightedDescription: 'When enabled, previous_response_id and session_hash affinity are scored by the advanced scheduler. When disabled, sticky accounts keep the legacy hard-hit behavior.',
+        codexStrictSessionRoutingTitle: 'Strict Codex session routing',
+        codexStrictSessionRoutingDescription: 'Disabled by default. When enabled globally, applies to all groups with OpenAI OAuth accounts; when disabled globally, individual OpenAI groups can still opt in. Persists new session bindings to a single upstream account, blocks cross-account failover, and rejects unbound legacy continuation requests.',
         subscriptionPriorityTitle: 'Subscription priority',
         subscriptionPriorityDescription: 'When enabled, the scheduler scores ChatGPT subscription accounts first and falls back to non-subscription accounts only if no subscription slot can be acquired.',
         weightsTitle: 'Scheduler weight overrides',
