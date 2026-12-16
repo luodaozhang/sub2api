@@ -510,6 +510,7 @@ const baseSettingsResponse = {
   openai_oauth_scheduling_rate_multiplier: 1,
   openai_advanced_scheduler_enabled: false,
   openai_advanced_scheduler_sticky_weighted_enabled: false,
+  openai_codex_strict_session_routing_enabled: false,
   openai_advanced_scheduler_subscription_priority_enabled: false,
   openai_advanced_scheduler_lb_top_k: "",
   openai_advanced_scheduler_weight_priority: "",
@@ -1581,6 +1582,23 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
       openai_oauth_scheduling_rate_multiplier: null,
+    }));
+  });
+
+  it("toggles and persists strict Codex session routing independently of advanced scheduler", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    const strictToggle = wrapper.get('[data-testid="openai-codex-strict-session-routing-toggle"]');
+    expect((strictToggle.element as HTMLInputElement).checked).toBe(false);
+
+    await strictToggle.setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      openai_advanced_scheduler_enabled: false,
+      openai_codex_strict_session_routing_enabled: true,
     }));
   });
 

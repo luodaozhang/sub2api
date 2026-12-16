@@ -1,0 +1,479 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codexsessionroute"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+)
+
+type codexStrictSettingRepoStub struct {
+	mu     sync.RWMutex
+	values map[string]string
+}
+
+func (r *codexStrictSettingRepoStub) Get(_ context.Context, key string) (*service.Setting, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	val, ok := r.values[key]
+	if !ok {
+		return nil, service.ErrSettingNotFound
+	}
+	return &service.Setting{Key: key, Value: val}, nil
+}
+
+func (r *codexStrictSettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	val, ok := r.values[key]
+	if !ok {
+		return "", service.ErrSettingNotFound
+	}
+	return val, nil
+}
+
+func (r *codexStrictSettingRepoStub) Set(_ context.Context, key, value string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.values == nil {
+		r.values = make(map[string]string)
+	}
+	r.values[key] = value
+	return nil
+}
+
+func (r *codexStrictSettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := r.values[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (r *codexStrictSettingRepoStub) SetMultiple(_ context.Context, settings map[string]string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.values == nil {
+		r.values = make(map[string]string)
+	}
+	for k, v := range settings {
+		r.values[k] = v
+	}
+	return nil
+}
+
+func (r *codexStrictSettingRepoStub) GetAll(_ context.Context) (map[string]string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(r.values))
+	for k, v := range r.values {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (r *codexStrictSettingRepoStub) Delete(_ context.Context, key string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.values, key)
+	return nil
+}
+
+type codexStrictAccountRepoStub struct {
+	service.AccountRepository
+	accounts []service.Account
+}
+
+func (r *codexStrictAccountRepoStub) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			acc := r.accounts[i]
+			return &acc, nil
+		}
+	}
+	return nil, service.ErrAccountNotFound
+}
+
+func (r *codexStrictAccountRepoStub) ListByGroup(_ context.Context, groupID int64) ([]service.Account, error) {
+	var out []service.Account
+	for _, acc := range r.accounts {
+		for _, gid := range acc.GroupIDs {
+			if gid == groupID {
+				out = append(out, acc)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *codexStrictAccountRepoStub) ListSchedulableByGroupIDAndPlatform(_ context.Context, groupID int64, platform string) ([]service.Account, error) {
+	var out []service.Account
+	for _, acc := range r.accounts {
+		if acc.Platform != platform || !acc.Schedulable || acc.Status != service.StatusActive {
+			continue
+		}
+		for _, gid := range acc.GroupIDs {
+			if gid == groupID {
+				out = append(out, acc)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *codexStrictAccountRepoStub) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	var out []service.Account
+	for _, acc := range r.accounts {
+		if acc.Platform == platform && acc.Schedulable && acc.Status == service.StatusActive {
+			out = append(out, acc)
+		}
+	}
+	return out, nil
+}
+
+type codexStrictRecordingUpstream struct {
+	service.HTTPUpstream
+	mu            sync.Mutex
+	accountCalls  []int64
+	responseByAcc func(accountID int64) (*http.Response, error)
+}
+
+func (u *codexStrictRecordingUpstream) DoWithTLS(_ *http.Request, _ string, accountID int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	u.mu.Lock()
+	u.accountCalls = append(u.accountCalls, accountID)
+	fn := u.responseByAcc
+	u.mu.Unlock()
+	return fn(accountID)
+}
+
+func (u *codexStrictRecordingUpstream) Do(req *http.Request, proxyURL string, accountID int64, concurrency int) (*http.Response, error) {
+	return u.DoWithTLS(req, proxyURL, accountID, concurrency, nil)
+}
+
+func (u *codexStrictRecordingUpstream) calls() []int64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]int64(nil), u.accountCalls...)
+}
+
+func newCodexStrictHandlerFixture(t *testing.T, runMode string, strictEnabled bool, accounts []service.Account, upstream service.HTTPUpstream) (*OpenAIGatewayHandler, *codexsessionroute.MemoryStore) {
+	t.Helper()
+	cfg := &config.Config{RunMode: runMode}
+	settingRepo := &codexStrictSettingRepoStub{values: map[string]string{}}
+	settingSvc := service.NewSettingService(settingRepo, cfg)
+	// UpdateSettings writes straight through into the package-level OpenAI scheduler setting cache.
+	require.NoError(t, settingSvc.UpdateSettings(context.Background(), &service.SystemSettings{
+		OpenAICodexStrictSessionRoutingEnabled: strictEnabled,
+	}))
+	t.Cleanup(func() {
+		_ = settingSvc.UpdateSettings(context.Background(), &service.SystemSettings{
+			OpenAICodexStrictSessionRoutingEnabled: false,
+		})
+	})
+
+	store := codexsessionroute.NewMemoryStore(24*time.Hour, nil)
+	restoreStore := codexsessionroute.SetStoreForTest(store)
+	t.Cleanup(restoreStore)
+
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+
+	accountRepo := &codexStrictAccountRepoStub{accounts: accounts}
+	gateway := service.NewOpenAIGatewayService(
+		accountRepo,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+		nil,
+		nil,
+		service.NewBillingService(cfg, nil),
+		nil,
+		billing,
+		upstream,
+		&service.DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		settingSvc,
+		nil,
+	)
+	h := NewOpenAIGatewayHandler(
+		gateway,
+		service.NewConcurrencyService(nil),
+		billing,
+		service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg),
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+	)
+	return h, store
+}
+
+func newCodexStrictResponsesGinContext(t *testing.T, groupID int64, apiKeyID int64, headers map[string]string, body string) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	c.Request = req
+	gid := groupID
+	apiKey := &service.APIKey{
+		ID:      apiKeyID,
+		UserID:  100,
+		GroupID: &gid,
+		Group: &service.Group{
+			ID:       groupID,
+			Platform: service.PlatformOpenAI,
+		},
+		User: &service.User{
+			ID:     100,
+			Status: service.StatusActive,
+		},
+	}
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{
+		UserID:      100,
+		Concurrency: 0,
+	})
+	return c, rec
+}
+
+func TestCodexStrictSession_PrepareAndClaimLifecycle(t *testing.T) {
+	groupOAuth := int64(3)
+	groupAPIKeyOnly := int64(2)
+	accounts := []service.Account{
+		{
+			ID: 14, Name: "codex-a", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{groupOAuth},
+		},
+		{
+			ID: 24, Name: "codex-b", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{groupOAuth},
+		},
+		{
+			ID: 30, Name: "azure-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{groupAPIKeyOnly},
+		},
+	}
+
+	h, store := newCodexStrictHandlerFixture(t, config.RunModeStandard, true, accounts, nil)
+	oauthKey := &service.APIKey{ID: 101, GroupID: &groupOAuth}
+	otherKey := &service.APIKey{ID: 202, GroupID: &groupOAuth}
+	apiKeyGroupKey := &service.APIKey{ID: 303, GroupID: &groupAPIKeyOnly}
+
+	// 1. Pure API-key group is never intercepted even when strict toggle is ON.
+	cAPIKey, _ := newCodexStrictResponsesGinContext(t, groupAPIKeyOnly, apiKeyGroupKey.ID, map[string]string{"session-id": "old-chat"}, `{"model":"gpt-5.3","input":[{"role":"assistant","content":"prev"}]}`)
+	st, _, rej := h.prepareCodexStrictSession(context.Background(), cAPIKey, apiKeyGroupKey, service.PlatformOpenAI, "", []byte(`{"model":"gpt-5.3","input":[{"role":"assistant","content":"prev"}]}`), zap.NewNop())
+	require.Nil(t, rej)
+	require.False(t, st.active)
+
+	// 2. Unbound old conversation (assistant history without route table entry) is rejected with 409.
+	oldBody := []byte(`{"model":"gpt-5.3-codex","input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old reply"},{"role":"user","content":"continue"}]}`)
+	cOld, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{"session-id": "legacy-thread-99"}, string(oldBody))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cOld, oauthKey, service.PlatformOpenAI, "", oldBody, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, codexSessionRouteRequiredCode, rej.code)
+
+	// 3. Brand-new Turn-1 conversation is allowed and claims route atomically.
+	turn1Body := []byte(`{"model":"gpt-5.3-codex","input":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`)
+	cTurn1, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"session-id":              "fresh-thread-1",
+		"x-codex-installation-id": "dev-laptop-A",
+	}, string(turn1Body))
+	st1, hash1, rej := h.prepareCodexStrictSession(context.Background(), cTurn1, oauthKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
+	require.Nil(t, rej)
+	require.True(t, st1.active)
+	require.NotEmpty(t, hash1)
+	require.Zero(t, st1.pinnedAccountID)
+
+	retryPinned, claimRej := st1.claimBeforeForward(context.Background(), h.gatewayService, &groupOAuth, 14, zap.NewNop())
+	require.False(t, retryPinned)
+	require.Nil(t, claimRej)
+	require.Equal(t, int64(14), st1.pinnedAccountID)
+
+	// 4. Turn-2 continuation on the same key and installation hits the persisted route and pins account 14.
+	cTurn2, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"session-id":              "fresh-thread-1",
+		"x-codex-installation-id": "dev-laptop-A",
+		"x-codex-turn-state":      "turn-state-blob",
+	}, string(oldBody))
+	st2, _, rej := h.prepareCodexStrictSession(context.Background(), cTurn2, oauthKey, service.PlatformOpenAI, "", oldBody, zap.NewNop())
+	require.Nil(t, rej)
+	require.True(t, st2.active)
+	require.Equal(t, int64(14), st2.pinnedAccountID)
+
+	// 5. Cross-API-key collision on bound session is rejected with 409 codex_session_route_conflict.
+	cWrongKey, _ := newCodexStrictResponsesGinContext(t, groupOAuth, otherKey.ID, map[string]string{"session-id": "fresh-thread-1"}, string(turn1Body))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cWrongKey, otherKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, codexSessionRouteConflictCode, rej.code)
+
+	// 6. Cross-installation collision on bound session is rejected with 409 codex_session_identity_mismatch.
+	cWrongInstall, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"session-id":              "fresh-thread-1",
+		"x-codex-installation-id": "dev-laptop-B",
+	}, string(turn1Body))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cWrongInstall, oauthKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, codexSessionIdentityMismatchCode, rej.code)
+
+	// 7. Subagent child thread inherits parent session's pinned account (14).
+	cSubagent, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"session-id":               "child-thread-1",
+		"x-codex-parent-thread-id": "fresh-thread-1",
+		"x-codex-installation-id":  "dev-laptop-A",
+	}, string(turn1Body))
+	stSub, _, rej := h.prepareCodexStrictSession(context.Background(), cSubagent, oauthKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
+	require.Nil(t, rej)
+	require.True(t, stSub.active)
+	require.Equal(t, int64(14), stSub.pinnedAccountID)
+
+	// 8. Concurrent Turn-1 CAS race: loser claiming account 24 converges onto winner account 14.
+	_, _, err := store.Claim(context.Background(), groupOAuth, "race-hash", oauthKey.ID, 14, "")
+	require.NoError(t, err)
+	loserState := codexStrictSessionState{
+		active:   true,
+		groupID:  groupOAuth,
+		apiKeyID: oauthKey.ID,
+		session:  service.OpenAICodexStrictSession{SessionHash: "race-hash"},
+	}
+	retryPinned, claimRej = loserState.claimBeforeForward(context.Background(), h.gatewayService, &groupOAuth, 24, zap.NewNop())
+	require.Nil(t, claimRej)
+	require.True(t, retryPinned, "CAS loser picking another account must converge onto the winning account")
+	require.Equal(t, int64(14), loserState.pinnedAccountID)
+
+	// 8b. WS response.create envelope with unbound assistant history is rejected with PolicyViolation.
+	wsOldBody := []byte(`{"type":"response.create","response":{"model":"gpt-5.3-codex","client_metadata":{"x-codex-turn-metadata":"{\"session_id\":\"ws-old-sess\"}"},"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}}`)
+	cWSOld, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, nil, string(wsOldBody))
+	_, _, wsRej := h.prepareCodexStrictSession(context.Background(), cWSOld, oauthKey, service.PlatformOpenAI, "", wsOldBody, zap.NewNop())
+	require.NotNil(t, wsRej)
+	require.Equal(t, http.StatusConflict, wsRej.status)
+	require.Equal(t, codexSessionRouteRequiredCode, wsRej.code)
+
+	// 9. Store unavailable fails closed with 503 when strict mode is ON.
+	restoreNil := codexsessionroute.SetStoreForTest(nil)
+	defer restoreNil()
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cTurn1, oauthKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusServiceUnavailable, rej.status)
+	require.Equal(t, codexSessionRouteUnavailableCode, rej.code)
+}
+
+func TestOpenAIResponses_CodexStrictBlocksCrossAccountFailoverAndUnboundContinuation(t *testing.T) {
+	groupID := int64(3)
+	oauthAccounts := []service.Account{
+		{
+			ID: 14, Name: "codex-a", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 1,
+			GroupIDs: []int64{groupID},
+			Credentials: map[string]any{
+				"access_token": "tok-a",
+			},
+		},
+		{
+			ID: 24, Name: "codex-b", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 2,
+			GroupIDs: []int64{groupID},
+			Credentials: map[string]any{
+				"access_token": "tok-b",
+			},
+		},
+	}
+
+	// Upstream always fails account 14 with 503 server_is_overloaded, and succeeds on account 24.
+	newUpstream := func() *codexStrictRecordingUpstream {
+		return &codexStrictRecordingUpstream{
+			responseByAcc: func(accountID int64) (*http.Response, error) {
+				if accountID == 14 {
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"server_error","code":"server_is_overloaded","message":"overloaded"}}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","model":"gpt-5.3-codex","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+				}, nil
+			},
+		}
+	}
+
+	// Strict mode ON:
+	// (a) Unbound continuation is rejected with 409 before any upstream call.
+	upstreamStrict := newUpstream()
+	hStrict, _ := newCodexStrictHandlerFixture(t, config.RunModeSimple, true, oauthAccounts, upstreamStrict)
+	cOld, recOld := newCodexStrictResponsesGinContext(
+		t, groupID, 101,
+		map[string]string{"session-id": "unbound-old-sess"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}`,
+	)
+	hStrict.Responses(cOld)
+	require.Equal(t, http.StatusConflict, recOld.Code, recOld.Body.String())
+	require.Equal(t, codexSessionRouteRequiredCode, gjson.GetBytes(recOld.Body.Bytes(), "error.code").String())
+	require.Empty(t, upstreamStrict.calls(), "unbound continuation must not hit any upstream account")
+
+	// (b) Turn-1 hits account 14, receives 503, and MUST NOT fail over to account 24.
+	cTurn1, recTurn1 := newCodexStrictResponsesGinContext(
+		t, groupID, 101,
+		map[string]string{"session-id": "strict-turn1-sess"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hello"}]}`,
+	)
+	hStrict.Responses(cTurn1)
+	require.NotEqual(t, http.StatusOK, recTurn1.Code)
+	callsStrict := upstreamStrict.calls()
+	require.NotEmpty(t, callsStrict)
+	for _, calledAcc := range callsStrict {
+		require.Equal(t, int64(14), calledAcc, "strict mode must never fail over to another account")
+	}
+
+	// Strict mode OFF: legacy behavior preserves failover from account 14 -> account 24.
+	upstreamLegacy := newUpstream()
+	hLegacy, _ := newCodexStrictHandlerFixture(t, config.RunModeSimple, false, oauthAccounts, upstreamLegacy)
+	cLegacy, recLegacy := newCodexStrictResponsesGinContext(
+		t, groupID, 101,
+		map[string]string{"session-id": "legacy-turn1-sess"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hello"}]}`,
+	)
+	hLegacy.Responses(cLegacy)
+	require.Equal(t, http.StatusOK, recLegacy.Code, recLegacy.Body.String())
+	require.Contains(t, upstreamLegacy.calls(), int64(14))
+	require.Contains(t, upstreamLegacy.calls(), int64(24))
+}

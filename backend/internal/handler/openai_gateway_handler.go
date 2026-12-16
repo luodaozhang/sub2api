@@ -699,6 +699,24 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
+	strictCodexState, strictCodexSessionHash, strictCodexReject := h.prepareCodexStrictSession(
+		c.Request.Context(), c, apiKey, requestPlatform, previousResponseID, body, reqLog,
+	)
+	if strictCodexReject != nil {
+		reqLog.Warn("openai.codex_strict_session_rejected",
+			zap.String("code", strictCodexReject.code),
+			zap.Int("status", strictCodexReject.status),
+			zap.String("session_hash", strictCodexSessionHash),
+		)
+		if strictCodexReject.status == http.StatusServiceUnavailable {
+			markOpsRoutingCapacityLimited(c)
+		}
+		h.handleStreamingAwareErrorWithCode(c, strictCodexReject.status, strictCodexReject.errType, strictCodexReject.code, strictCodexReject.message, streamStarted, false)
+		return
+	}
+	if strictCodexSessionHash != "" {
+		sessionHash = strictCodexSessionHash
+	}
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
@@ -741,6 +759,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	poolDenials := newCompositePoolPlatformDenials()
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	selectionCtx := c.Request.Context()
+	if strictCodexState.pinnedAccountID > 0 {
+		selectionCtx = service.WithOpenAICodexStrictPinnedAccount(selectionCtx, strictCodexState.pinnedAccountID)
+	}
 	var (
 		requestPayloadHashComputed bool
 		requestPayloadHashValue    string
@@ -786,6 +807,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
 			if len(failedAccountIDs) == 0 {
+				if errors.Is(err, service.ErrCodexPinnedAccountUnavailable) {
+					markOpsRoutingCapacityLimited(c)
+					reject := codexPinnedAccountUnavailableReject()
+					h.handleStreamingAwareErrorWithCode(c, reject.status, reject.errType, reject.code, reject.message, streamStarted, false)
+					return
+				}
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
@@ -953,6 +980,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
+			if strictCodexState.pinnedAccountID > 0 {
+				markOpsRoutingCapacityLimited(c)
+				reject := codexPinnedAccountUnavailableReject()
+				h.handleStreamingAwareErrorWithCode(c, reject.status, reject.errType, reject.code, reject.message, streamStarted, false)
+				return
+			}
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
@@ -963,6 +996,29 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if slotResult != openAISlotAcquireOK {
 			return
+		}
+		if strictCodexState.active {
+			retryPinned, claimReject := strictCodexState.claimBeforeForward(c.Request.Context(), h.gatewayService, apiKey.GroupID, account.ID, reqLog)
+			if claimReject != nil {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				if claimReject.status == http.StatusServiceUnavailable {
+					markOpsRoutingCapacityLimited(c)
+				}
+				h.handleStreamingAwareErrorWithCode(c, claimReject.status, claimReject.errType, claimReject.code, claimReject.message, streamStarted, false)
+				return
+			}
+			if retryPinned {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				selectionCtx = service.WithOpenAICodexStrictPinnedAccount(selectionCtx, strictCodexState.pinnedAccountID)
+				continue
+			}
+			if strictCodexState.pinnedAccountID > 0 {
+				selectionCtx = service.WithOpenAICodexStrictPinnedAccount(selectionCtx, strictCodexState.pinnedAccountID)
+			}
 		}
 
 		// Forward request
@@ -1138,8 +1194,20 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 								return
 							case <-time.After(retryDelay):
 							}
+							if strictCodexState.active {
+								selectionCtx = service.WithOpenAICodexStrictPinnedAccount(selectionCtx, account.ID)
+							}
 							continue
 						}
+					}
+					if strictCodexState.active {
+						reqLog.Warn("openai.codex_strict_session_failover_blocked",
+							zap.Int64("account_id", account.ID),
+							zap.Int("upstream_status", failoverErr.StatusCode),
+							zap.String("session_hash", sessionHash),
+						)
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
@@ -3260,6 +3328,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		firstMessage,
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
+	strictCodexWSState, strictCodexWSSessionHash, strictCodexWSReject := h.prepareCodexStrictSession(
+		ctx, c, apiKey, requestPlatform, previousResponseID, firstMessage, reqLog,
+	)
+	if strictCodexWSReject != nil {
+		reqLog.Warn("openai.websocket_codex_strict_session_rejected",
+			zap.String("code", strictCodexWSReject.code),
+			zap.Int("status", strictCodexWSReject.status),
+			zap.String("session_hash", strictCodexWSSessionHash),
+		)
+		writeCodexStrictSessionWSError(ctx, wsConn, strictCodexWSReject)
+		closeOpenAIClientWS(wsConn, strictCodexWSReject.wsStatus, strictCodexWSReject.code)
+		return
+	}
+	if strictCodexWSSessionHash != "" {
+		sessionHash = strictCodexWSSessionHash
+	}
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -3297,6 +3381,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		releaseAccountSlot()
 		if !failoverErr.ShouldRetryNextAccount() {
+			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			return false
+		}
+		if strictCodexWSState.active {
+			reqLog.Warn("openai.websocket_codex_strict_session_failover_blocked",
+				zap.Int64("account_id", account.ID),
+				zap.Int("upstream_status", failoverErr.StatusCode),
+				zap.String("session_hash", sessionHash),
+			)
 			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
 			return false
 		}
@@ -3345,6 +3438,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	ctx = wsPricingCtx
 	wsPoolDenials := newCompositePoolPlatformDenials()
 	wsSelectionCtx := ctx
+	if strictCodexWSState.pinnedAccountID > 0 {
+		wsSelectionCtx = service.WithOpenAICodexStrictPinnedAccount(wsSelectionCtx, strictCodexWSState.pinnedAccountID)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -3375,6 +3471,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
+			if errors.Is(err, service.ErrCodexPinnedAccountUnavailable) {
+				reject := codexPinnedAccountUnavailableReject()
+				writeCodexStrictSessionWSError(ctx, wsConn, reject)
+				closeOpenAIClientWS(wsConn, reject.wsStatus, reject.code)
+				return
+			}
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
@@ -3445,6 +3547,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					accountReleaseFunc()
 				}
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
+				if strictCodexWSState.pinnedAccountID > 0 {
+					reject := codexPinnedAccountUnavailableReject()
+					writeCodexStrictSessionWSError(ctx, wsConn, reject)
+					closeOpenAIClientWS(wsConn, reject.wsStatus, reject.code)
+					return
+				}
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
 					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
@@ -3482,6 +3590,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					fastReleaseFunc()
 				}
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
+				if strictCodexWSState.pinnedAccountID > 0 {
+					reject := codexPinnedAccountUnavailableReject()
+					writeCodexStrictSessionWSError(ctx, wsConn, reject)
+					closeOpenAIClientWS(wsConn, reject.wsStatus, reject.code)
+					return
+				}
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
 					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
@@ -3507,6 +3621,23 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
+		if strictCodexWSState.active {
+			retryPinned, claimReject := strictCodexWSState.claimBeforeForward(ctx, h.gatewayService, apiKey.GroupID, account.ID, reqLog)
+			if claimReject != nil {
+				releaseAccountSlot()
+				writeCodexStrictSessionWSError(ctx, wsConn, claimReject)
+				closeOpenAIClientWS(wsConn, claimReject.wsStatus, claimReject.code)
+				return
+			}
+			if retryPinned {
+				releaseAccountSlot()
+				wsSelectionCtx = service.WithOpenAICodexStrictPinnedAccount(wsSelectionCtx, strictCodexWSState.pinnedAccountID)
+				continue
+			}
+			if strictCodexWSState.pinnedAccountID > 0 {
+				wsSelectionCtx = service.WithOpenAICodexStrictPinnedAccount(wsSelectionCtx, strictCodexWSState.pinnedAccountID)
+			}
+		}
 		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
@@ -3671,6 +3802,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if turn == 1 {
 					return nil
 				}
+				strictCodexWSState.touch(ctx, reqLog)
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。

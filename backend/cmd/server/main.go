@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"flag"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codexsessionroute"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/providertraffic"
 	"log"
 	"net/http"
@@ -156,6 +157,8 @@ func runMainServer() {
 	defer app.Cleanup()
 	stopTraffic := providertraffic.Start(cfg.Database.DSN())
 	defer stopTraffic()
+	stopCodexSessionRoute := codexsessionroute.Start(cfg.Database.DSN())
+	defer stopCodexSessionRoute()
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
