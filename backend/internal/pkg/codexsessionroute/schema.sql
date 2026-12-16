@@ -14,3 +14,8 @@ CREATE TABLE IF NOT EXISTS company_codex.session_routes (
 );
 CREATE INDEX IF NOT EXISTS codex_session_routes_expires_idx
   ON company_codex.session_routes (expires_at);
+CREATE TABLE IF NOT EXISTS company_codex.group_policies (
+  group_id bigint PRIMARY KEY,
+  strict_session_routing_enabled boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);

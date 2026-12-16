@@ -672,6 +672,7 @@ export interface AdminGroup extends Group {
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  codex_strict_session_routing_enabled?: boolean
 
   // 分组排序
   sort_order: number
@@ -861,6 +862,7 @@ export interface CreateGroupRequest {
   supported_model_scopes?: string[]
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  codex_strict_session_routing_enabled?: boolean
   allow_messages_dispatch?: boolean
   allow_live?: boolean
   default_mapped_model?: string
@@ -930,6 +932,7 @@ export interface UpdateGroupRequest {
   supported_model_scopes?: string[]
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  codex_strict_session_routing_enabled?: boolean
   allow_messages_dispatch?: boolean
   allow_live?: boolean
   default_mapped_model?: string

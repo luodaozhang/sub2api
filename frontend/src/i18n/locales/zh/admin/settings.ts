@@ -1307,7 +1307,7 @@ export default {
         stickyWeightedTitle: '粘性加权',
         stickyWeightedDescription: '开启后 previous_response_id 和 session_hash 粘性进入高级调度打分；关闭时仍按旧逻辑硬命中粘性账号。',
         codexStrictSessionRoutingTitle: 'Codex 严格会话路由',
-        codexStrictSessionRoutingDescription: '默认关闭。仅作用于含 OpenAI OAuth 账号的分组，开启后将新会话持久化绑定到固定上游账号，禁止失败时跨号重试，并拒绝未建立路由表的旧对话续传请求。',
+        codexStrictSessionRoutingDescription: '默认关闭。全局开启后作用于所有含 OpenAI OAuth 账号的分组；全局关闭时，也可在单个 OpenAI 分组中单独开启。开启后将新会话持久化绑定到固定上游账号，禁止失败时跨号重试，并拒绝未建立路由表的旧对话续传请求。',
         subscriptionPriorityTitle: '订阅优先',
         subscriptionPriorityDescription: '开启后先在 ChatGPT 订阅账号池中按权值选取；订阅池拿不到席位时再回退到非订阅账号池。',
         weightsTitle: '调度权值覆盖',

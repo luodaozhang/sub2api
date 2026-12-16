@@ -60,16 +60,36 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 	if requestPlatform != service.PlatformOpenAI || compositePoolAttemptPolicyApplies(c, apiKey) {
 		return codexStrictSessionState{}, "", nil
 	}
-	if !h.gatewayService.IsOpenAICodexStrictSessionRoutingEnabled(ctx) {
-		return codexStrictSessionState{}, "", nil
-	}
-	if !h.gatewayService.GroupHasOpenAIOAuthAccount(ctx, apiKey.GroupID) {
-		return codexStrictSessionState{}, "", nil
-	}
 
 	groupID := int64(0)
 	if apiKey.GroupID != nil {
 		groupID = *apiKey.GroupID
+	}
+	globalEnabled := h.gatewayService.IsOpenAICodexStrictSessionRoutingEnabled(ctx)
+	groupEnabled := false
+	if groupID > 0 {
+		var policyErr error
+		groupEnabled, policyErr = codexsessionroute.GetGroupStrictRouting(ctx, groupID)
+		if policyErr != nil {
+			if reqLog != nil {
+				reqLog.Warn("openai.codex_strict_group_policy_get_failed",
+					zap.Int64("group_id", groupID),
+					zap.Error(policyErr),
+				)
+			}
+			if groupEnabled || globalEnabled {
+				return codexStrictSessionState{active: true, groupID: groupID, apiKeyID: apiKey.ID}, "", &codexStrictSessionReject{
+					status:   http.StatusServiceUnavailable,
+					errType:  "api_error",
+					code:     codexSessionRouteUnavailableCode,
+					message:  codexSessionRouteUnavailableMsg,
+					wsStatus: coderws.StatusTryAgainLater,
+				}
+			}
+		}
+	}
+	if !groupEnabled && (!globalEnabled || !h.gatewayService.GroupHasOpenAIOAuthAccount(ctx, apiKey.GroupID)) {
+		return codexStrictSessionState{}, "", nil
 	}
 	session := service.ResolveOpenAICodexStrictSession(c, body)
 	state := codexStrictSessionState{

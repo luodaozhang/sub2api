@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 //go:embed schema.sql
@@ -29,13 +29,15 @@ const (
 	MinTTL     = 1 * time.Hour
 	MaxTTL     = 30 * 24 * time.Hour
 
-	ttlEnvKey            = "COMPANY_CODEX_SESSION_ROUTE_TTL_HOURS"
-	touchThrottleWindow  = 5 * time.Minute
-	gcInterval           = 10 * time.Minute
-	gcBatchLimit         = 2000
-	dbOpTimeout          = 2 * time.Second
-	schemaInitTimeout    = 3 * time.Second
-	maxTouchCacheEntries = 65536
+	ttlEnvKey                  = "COMPANY_CODEX_SESSION_ROUTE_TTL_HOURS"
+	touchThrottleWindow        = 5 * time.Minute
+	groupPolicyCacheTTL        = 5 * time.Second
+	gcInterval                 = 10 * time.Minute
+	gcBatchLimit               = 2000
+	dbOpTimeout                = 2 * time.Second
+	schemaInitTimeout          = 3 * time.Second
+	maxTouchCacheEntries       = 65536
+	maxGroupPolicyCacheEntries = 4096
 )
 
 // ErrStoreUnavailable is returned when strict session routing is active but the
@@ -62,6 +64,14 @@ type Store interface {
 	Claim(ctx context.Context, groupID int64, sessionHash string, apiKeyID int64, accountID int64, identityHash string) (*Route, bool, error)
 	// Touch refreshes sliding TTL for an existing route owned by apiKeyID and accountID.
 	Touch(ctx context.Context, groupID int64, sessionHash string, apiKeyID int64, accountID int64) error
+	// GetGroupStrictRouting returns whether strict session routing is explicitly enabled for groupID.
+	GetGroupStrictRouting(ctx context.Context, groupID int64) (bool, error)
+	// ListGroupStrictRouting returns the enabled flags for the requested group IDs.
+	ListGroupStrictRouting(ctx context.Context, groupIDs []int64) (map[int64]bool, error)
+	// SetGroupStrictRouting persists the per-group strict session routing toggle.
+	SetGroupStrictRouting(ctx context.Context, groupID int64, enabled bool) error
+	// DeleteGroupPolicy removes any stored per-group policy row.
+	DeleteGroupPolicy(ctx context.Context, groupID int64) error
 	TTL() time.Duration
 	Close() error
 }
@@ -145,6 +155,59 @@ func Touch(ctx context.Context, groupID int64, sessionHash string, apiKeyID int6
 	return s.Touch(ctx, groupID, sessionHash, apiKeyID, accountID)
 }
 
+// GetGroupStrictRouting returns whether strict Codex session routing is enabled for a group.
+// When the store has not been started, it returns (false, nil) so non-strict flows stay unaffected.
+func GetGroupStrictRouting(ctx context.Context, groupID int64) (bool, error) {
+	if groupID <= 0 {
+		return false, nil
+	}
+	s := Current()
+	if s == nil {
+		return false, nil
+	}
+	return s.GetGroupStrictRouting(ctx, groupID)
+}
+
+// ListGroupStrictRouting returns the per-group strict routing enabled flags for groupIDs.
+func ListGroupStrictRouting(ctx context.Context, groupIDs []int64) (map[int64]bool, error) {
+	if len(groupIDs) == 0 {
+		return map[int64]bool{}, nil
+	}
+	s := Current()
+	if s == nil {
+		return map[int64]bool{}, nil
+	}
+	return s.ListGroupStrictRouting(ctx, groupIDs)
+}
+
+// SetGroupStrictRouting persists the per-group strict routing toggle.
+// Turning a group off when no store is active is a no-op; enabling requires an active store.
+func SetGroupStrictRouting(ctx context.Context, groupID int64, enabled bool) error {
+	if groupID <= 0 {
+		return errors.New("invalid codex group policy group id")
+	}
+	s := Current()
+	if s == nil {
+		if !enabled {
+			return nil
+		}
+		return ErrStoreUnavailable
+	}
+	return s.SetGroupStrictRouting(ctx, groupID, enabled)
+}
+
+// DeleteGroupPolicy removes stored policy state for a deleted or non-OpenAI group.
+func DeleteGroupPolicy(ctx context.Context, groupID int64) error {
+	if groupID <= 0 {
+		return nil
+	}
+	s := Current()
+	if s == nil {
+		return nil
+	}
+	return s.DeleteGroupPolicy(ctx, groupID)
+}
+
 // Start initializes the PostgreSQL-backed session route store and background GC.
 // It never aborts server startup; if the DB is transiently unreachable at boot,
 // schema bootstrap is retried lazily when strict session routing is turned on.
@@ -187,17 +250,24 @@ type routeKey struct {
 	sessionHash string
 }
 
+type groupPolicyCacheEntry struct {
+	enabled   bool
+	expiresAt time.Time
+}
+
 type postgresStore struct {
-	db          *sql.DB
-	ttl         time.Duration
-	now         func() time.Time
-	schemaReady atomic.Bool
-	schemaMu    sync.Mutex
-	touchMu     sync.Mutex
-	lastTouched map[routeKey]time.Time
-	stop        chan struct{}
-	done        chan struct{}
-	closeOnce   sync.Once
+	db            *sql.DB
+	ttl           time.Duration
+	now           func() time.Time
+	schemaReady   atomic.Bool
+	schemaMu      sync.Mutex
+	touchMu       sync.Mutex
+	lastTouched   map[routeKey]time.Time
+	policyMu      sync.RWMutex
+	groupPolicies map[int64]groupPolicyCacheEntry
+	stop          chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
 }
 
 func newPostgresStore(db *sql.DB, ttl time.Duration) *postgresStore {
@@ -205,12 +275,13 @@ func newPostgresStore(db *sql.DB, ttl time.Duration) *postgresStore {
 		ttl = DefaultTTL
 	}
 	return &postgresStore{
-		db:          db,
-		ttl:         ttl,
-		now:         time.Now,
-		lastTouched: make(map[routeKey]time.Time),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		db:            db,
+		ttl:           ttl,
+		now:           time.Now,
+		lastTouched:   make(map[routeKey]time.Time),
+		groupPolicies: make(map[int64]groupPolicyCacheEntry),
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -414,6 +485,156 @@ func (s *postgresStore) recordTouchTime(key routeKey, now time.Time) {
 	s.lastTouched[key] = now
 }
 
+const (
+	getGroupPolicySQL = `
+SELECT strict_session_routing_enabled
+FROM company_codex.group_policies
+WHERE group_id = $1`
+	listGroupPoliciesSQL = `
+SELECT group_id, strict_session_routing_enabled
+FROM company_codex.group_policies
+WHERE group_id = ANY($1)`
+	upsertGroupPolicySQL = `
+INSERT INTO company_codex.group_policies (group_id, strict_session_routing_enabled, updated_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (group_id) DO UPDATE
+  SET strict_session_routing_enabled = EXCLUDED.strict_session_routing_enabled,
+      updated_at = EXCLUDED.updated_at`
+	deleteGroupPolicySQL = `
+DELETE FROM company_codex.group_policies
+WHERE group_id = $1`
+)
+
+func (s *postgresStore) setCachedGroupPolicy(groupID int64, enabled bool, now time.Time) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if len(s.groupPolicies) >= maxGroupPolicyCacheEntries {
+		clear(s.groupPolicies)
+	}
+	s.groupPolicies[groupID] = groupPolicyCacheEntry{
+		enabled:   enabled,
+		expiresAt: now.Add(groupPolicyCacheTTL),
+	}
+}
+
+func (s *postgresStore) deleteCachedGroupPolicy(groupID int64) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	delete(s.groupPolicies, groupID)
+}
+
+func (s *postgresStore) GetGroupStrictRouting(ctx context.Context, groupID int64) (bool, error) {
+	if groupID <= 0 {
+		return false, nil
+	}
+	now := s.now().UTC()
+	s.policyMu.RLock()
+	cached, hasCached := s.groupPolicies[groupID]
+	s.policyMu.RUnlock()
+	if hasCached && now.Before(cached.expiresAt) {
+		return cached.enabled, nil
+	}
+	staleEnabled := hasCached && cached.enabled
+
+	if err := s.ensureSchema(ctx); err != nil {
+		return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+
+	var enabled bool
+	err := s.db.QueryRowContext(opCtx, getGroupPolicySQL, groupID).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.setCachedGroupPolicy(groupID, false, now)
+		return false, nil
+	}
+	if err != nil {
+		return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.setCachedGroupPolicy(groupID, enabled, now)
+	return enabled, nil
+}
+
+func (s *postgresStore) ListGroupStrictRouting(ctx context.Context, groupIDs []int64) (map[int64]bool, error) {
+	result := make(map[int64]bool, len(groupIDs))
+	uniqueIDs := make([]int64, 0, len(groupIDs))
+	seen := make(map[int64]struct{}, len(groupIDs))
+	for _, id := range groupIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+
+	rows, err := s.db.QueryContext(opCtx, listGroupPoliciesSQL, pq.Array(uniqueIDs))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var groupID int64
+		var enabled bool
+		if scanErr := rows.Scan(&groupID, &enabled); scanErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, scanErr)
+		}
+		if enabled {
+			result[groupID] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return result, nil
+}
+
+func (s *postgresStore) SetGroupStrictRouting(ctx context.Context, groupID int64, enabled bool) error {
+	if groupID <= 0 {
+		return errors.New("invalid codex group policy group id")
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+
+	now := s.now().UTC()
+	if _, err := s.db.ExecContext(opCtx, upsertGroupPolicySQL, groupID, enabled, now); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.setCachedGroupPolicy(groupID, enabled, now)
+	return nil
+}
+
+func (s *postgresStore) DeleteGroupPolicy(ctx context.Context, groupID int64) error {
+	if groupID <= 0 {
+		return nil
+	}
+	if err := s.ensureSchema(ctx); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
+	defer cancel()
+
+	if _, err := s.db.ExecContext(opCtx, deleteGroupPolicySQL, groupID); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.deleteCachedGroupPolicy(groupID)
+	return nil
+}
+
 func (s *postgresStore) expireBatch() {
 	if !s.schemaReady.Load() {
 		return
@@ -464,10 +685,11 @@ func (s *postgresStore) Close() error {
 
 // MemoryStore is an in-memory Store implementation for unit tests.
 type MemoryStore struct {
-	mu     sync.Mutex
-	routes map[routeKey]Route
-	ttl    time.Duration
-	now    func() time.Time
+	mu            sync.Mutex
+	routes        map[routeKey]Route
+	groupPolicies map[int64]bool
+	ttl           time.Duration
+	now           func() time.Time
 }
 
 // NewMemoryStore creates an in-memory Store with the provided TTL (defaulting to DefaultTTL).
@@ -479,9 +701,10 @@ func NewMemoryStore(ttl time.Duration, now func() time.Time) *MemoryStore {
 		now = time.Now
 	}
 	return &MemoryStore{
-		routes: make(map[routeKey]Route),
-		ttl:    ttl,
-		now:    now,
+		routes:        make(map[routeKey]Route),
+		groupPolicies: make(map[int64]bool),
+		ttl:           ttl,
+		now:           now,
 	}
 }
 
@@ -551,6 +774,48 @@ func (m *MemoryStore) Touch(_ context.Context, groupID int64, sessionHash string
 	existing.LastSeenAt = now
 	existing.ExpiresAt = now.Add(m.ttl)
 	m.routes[key] = existing
+	return nil
+}
+
+func (m *MemoryStore) GetGroupStrictRouting(_ context.Context, groupID int64) (bool, error) {
+	if groupID <= 0 {
+		return false, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.groupPolicies[groupID], nil
+}
+
+func (m *MemoryStore) ListGroupStrictRouting(_ context.Context, groupIDs []int64) (map[int64]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]bool, len(groupIDs))
+	for _, id := range groupIDs {
+		if m.groupPolicies[id] {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) SetGroupStrictRouting(_ context.Context, groupID int64, enabled bool) error {
+	if groupID <= 0 {
+		return errors.New("invalid codex group policy group id")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if enabled {
+		m.groupPolicies[groupID] = true
+	} else {
+		delete(m.groupPolicies, groupID)
+	}
+	return nil
+}
+
+func (m *MemoryStore) DeleteGroupPolicy(_ context.Context, groupID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.groupPolicies, groupID)
 	return nil
 }
 

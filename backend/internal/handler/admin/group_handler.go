@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codexsessionroute"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/platform/liveattestation"
@@ -248,6 +250,8 @@ type CreateGroupRequest struct {
 	ModelAllowlist              service.GroupModelAllowlist               `json:"model_allowlist"`
 	// 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
 	CodexModelsManifestConfig service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	// Codex 严格会话路由分组开关（仅 openai 平台使用）。
+	CodexStrictSessionRoutingEnabled bool `json:"codex_strict_session_routing_enabled"`
 	// 分组 RPM 上限（0 = 不限制）
 	RPMLimit int `json:"rpm_limit"`
 	// Anthropic/OpenAI 请求推理强度上限，空字符串表示不限制。
@@ -326,6 +330,8 @@ type UpdateGroupRequest struct {
 	ModelAllowlist              *service.GroupModelAllowlist               `json:"model_allowlist"`
 	// 固定账号 manifest 配置；nil 表示不修改。
 	CodexModelsManifestConfig *service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	// Codex 严格会话路由分组开关（仅 openai 平台使用）；nil 表示不修改。
+	CodexStrictSessionRoutingEnabled *bool `json:"codex_strict_session_routing_enabled"`
 	// 分组 RPM 上限（0 = 不限制）；nil 表示未提供不改动
 	RPMLimit *int `json:"rpm_limit"`
 	// Anthropic/OpenAI 请求推理强度上限；空字符串清除，nil 不修改。
@@ -399,6 +405,7 @@ func (h *GroupHandler) List(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.decorateAdminGroupsCodexStrict(c.Request.Context(), outGroups)
 	response.Paginated(c, outGroups, total, page, pageSize)
 }
 
@@ -586,6 +593,7 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 	for i := range groups {
 		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
 	}
+	h.decorateAdminGroupsCodexStrict(c.Request.Context(), outGroups)
 	response.Success(c, outGroups)
 }
 
@@ -611,7 +619,9 @@ func (h *GroupHandler) GetByID(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	h.decorateAdminGroupCodexStrict(c.Request.Context(), out)
+	response.Success(c, out)
 }
 
 // GetGroupModelAllowlistCandidates handles getting candidate model IDs for the group model allowlist.
@@ -665,8 +675,13 @@ func (h *GroupHandler) Create(c *gin.Context) {
 
 	// platform 是 omitempty：预校验必须用与 CreateGroup 落库一致的归一化平台，
 	// 否则省略 platform 的请求会被误判成「平台不支持利润控制」。
-	if err := service.ValidateProfitControlConfig(service.NormalizeGroupPlatform(req.Platform), req.ProfitControlEnabled, float64ValueOrDefault(req.ProfitMinMargin, 0), float64ValueOrDefault(req.ProfitSafetyBuffer, 0)); err != nil {
+	normalizedPlatform := service.NormalizeGroupPlatform(req.Platform)
+	if err := service.ValidateProfitControlConfig(normalizedPlatform, req.ProfitControlEnabled, float64ValueOrDefault(req.ProfitMinMargin, 0), float64ValueOrDefault(req.ProfitSafetyBuffer, 0)); err != nil {
 		response.BadRequest(c, err.Error())
+		return
+	}
+	if !h.isSimpleMode() && normalizedPlatform == service.PlatformOpenAI && req.CodexStrictSessionRoutingEnabled && codexsessionroute.Current() == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Codex session route store is unavailable")
 		return
 	}
 
@@ -744,7 +759,16 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	if group.Platform == service.PlatformOpenAI && req.CodexStrictSessionRoutingEnabled {
+		if setErr := codexsessionroute.SetGroupStrictRouting(c.Request.Context(), group.ID, true); setErr != nil {
+			slog.Warn("codex_strict_group_policy_create_failed", "group_id", group.ID, "error", setErr)
+			response.Error(c, http.StatusServiceUnavailable, "Failed to persist Codex strict session routing setting for group")
+			return
+		}
+		out.CodexStrictSessionRoutingEnabled = true
+	}
+	response.Success(c, out)
 }
 
 // Duplicate handles creating an inactive group copy with the source account bindings.
@@ -772,7 +796,17 @@ func (h *GroupHandler) Duplicate(c *gin.Context) {
 			if execErr != nil {
 				return nil, execErr
 			}
-			return dto.GroupFromServiceAdmin(group), nil
+			out := dto.GroupFromServiceAdmin(group)
+			if group.Platform == service.PlatformOpenAI {
+				if srcEnabled, policyErr := codexsessionroute.GetGroupStrictRouting(ctx, groupID); policyErr == nil && srcEnabled {
+					if setErr := codexsessionroute.SetGroupStrictRouting(ctx, group.ID, true); setErr == nil {
+						out.CodexStrictSessionRoutingEnabled = true
+					} else {
+						slog.Warn("codex_strict_group_policy_duplicate_failed", "source_group_id", groupID, "target_group_id", group.ID, "error", setErr)
+					}
+				}
+			}
+			return out, nil
 		},
 	)
 	if err != nil {
@@ -783,7 +817,9 @@ func (h *GroupHandler) Duplicate(c *gin.Context) {
 				slog.Warn("group_duplicate_recovery_failed", "group_id", groupID, "actor_scope", actorScope, "reason", reason, "error", recoverErr)
 			} else if recovered != nil {
 				c.Header("X-Idempotency-Recovered", "true")
-				response.Success(c, dto.GroupFromServiceAdmin(recovered))
+				out := dto.GroupFromServiceAdmin(recovered)
+				h.decorateAdminGroupCodexStrict(c.Request.Context(), out)
+				response.Success(c, out)
 				return
 			}
 		}
@@ -893,7 +929,25 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		response.Success(c, groupForSimpleMode(group))
 		return
 	}
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	out := dto.GroupFromServiceAdmin(group)
+	if group.Platform != service.PlatformOpenAI {
+		if req.CodexStrictSessionRoutingEnabled != nil || (req.Platform != "" && req.Platform != service.PlatformOpenAI) {
+			if delErr := codexsessionroute.DeleteGroupPolicy(c.Request.Context(), group.ID); delErr != nil {
+				slog.Warn("codex_strict_group_policy_clear_failed", "group_id", group.ID, "error", delErr)
+			}
+		}
+		out.CodexStrictSessionRoutingEnabled = false
+	} else if req.CodexStrictSessionRoutingEnabled != nil {
+		if setErr := codexsessionroute.SetGroupStrictRouting(c.Request.Context(), group.ID, *req.CodexStrictSessionRoutingEnabled); setErr != nil {
+			slog.Warn("codex_strict_group_policy_update_failed", "group_id", group.ID, "error", setErr)
+			response.Error(c, http.StatusServiceUnavailable, "Failed to persist Codex strict session routing setting for group")
+			return
+		}
+		out.CodexStrictSessionRoutingEnabled = *req.CodexStrictSessionRoutingEnabled
+	} else {
+		h.decorateAdminGroupCodexStrict(c.Request.Context(), out)
+	}
+	response.Success(c, out)
 }
 
 // Delete handles deleting a group
@@ -917,8 +971,48 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if delErr := codexsessionroute.DeleteGroupPolicy(c.Request.Context(), groupID); delErr != nil {
+		slog.Warn("codex_strict_group_policy_delete_failed", "group_id", groupID, "error", delErr)
+	}
 
 	response.Success(c, gin.H{"message": "Group deleted successfully"})
+}
+
+func (h *GroupHandler) decorateAdminGroupCodexStrict(ctx context.Context, out *dto.AdminGroup) {
+	if out == nil || out.Platform != service.PlatformOpenAI || out.ID <= 0 {
+		return
+	}
+	enabled, err := codexsessionroute.GetGroupStrictRouting(ctx, out.ID)
+	if err != nil {
+		slog.Warn("codex_strict_group_policy_read_failed", "group_id", out.ID, "error", err)
+		return
+	}
+	out.CodexStrictSessionRoutingEnabled = enabled
+}
+
+func (h *GroupHandler) decorateAdminGroupsCodexStrict(ctx context.Context, outGroups []dto.AdminGroup) {
+	if len(outGroups) == 0 {
+		return
+	}
+	openAIGroupIDs := make([]int64, 0, len(outGroups))
+	for i := range outGroups {
+		if outGroups[i].Platform == service.PlatformOpenAI && outGroups[i].ID > 0 {
+			openAIGroupIDs = append(openAIGroupIDs, outGroups[i].ID)
+		}
+	}
+	if len(openAIGroupIDs) == 0 {
+		return
+	}
+	policies, err := codexsessionroute.ListGroupStrictRouting(ctx, openAIGroupIDs)
+	if err != nil {
+		slog.Warn("codex_strict_group_policy_list_failed", "error", err)
+		return
+	}
+	for i := range outGroups {
+		if outGroups[i].Platform == service.PlatformOpenAI {
+			outGroups[i].CodexStrictSessionRoutingEnabled = policies[outGroups[i].ID]
+		}
+	}
 }
 
 // GetStats handles getting group statistics

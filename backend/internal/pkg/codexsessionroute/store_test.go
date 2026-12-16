@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -173,6 +174,119 @@ func TestPostgresStoreSQLFlowWithSQLMock(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, claimed)
 	require.Equal(t, int64(14), existing.AccountID)
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGroupPolicyMemoryStoreAndNilSafety(t *testing.T) {
+	restoreNil := SetStoreForTest(nil)
+	enabled, err := GetGroupStrictRouting(context.Background(), 3)
+	require.NoError(t, err)
+	require.False(t, enabled)
+
+	listed, err := ListGroupStrictRouting(context.Background(), []int64{3, 4})
+	require.NoError(t, err)
+	require.Empty(t, listed)
+
+	require.NoError(t, SetGroupStrictRouting(context.Background(), 3, false))
+	require.NoError(t, DeleteGroupPolicy(context.Background(), 3))
+	require.ErrorIs(t, SetGroupStrictRouting(context.Background(), 3, true), ErrStoreUnavailable)
+	restoreNil()
+
+	mem := NewMemoryStore(24*time.Hour, nil)
+	restoreMem := SetStoreForTest(mem)
+	defer restoreMem()
+
+	require.NoError(t, SetGroupStrictRouting(context.Background(), 10, true))
+	require.NoError(t, SetGroupStrictRouting(context.Background(), 11, false))
+
+	enabled10, err := GetGroupStrictRouting(context.Background(), 10)
+	require.NoError(t, err)
+	require.True(t, enabled10)
+
+	enabled11, err := GetGroupStrictRouting(context.Background(), 11)
+	require.NoError(t, err)
+	require.False(t, enabled11)
+
+	batch, err := ListGroupStrictRouting(context.Background(), []int64{10, 11, 12})
+	require.NoError(t, err)
+	require.Equal(t, map[int64]bool{10: true}, batch)
+
+	require.NoError(t, DeleteGroupPolicy(context.Background(), 10))
+	enabled10AfterDel, err := GetGroupStrictRouting(context.Background(), 10)
+	require.NoError(t, err)
+	require.False(t, enabled10AfterDel)
+}
+
+func TestPostgresStoreGroupPolicySQLAndCache(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store := newPostgresStore(db, 24*time.Hour)
+	store.now = func() time.Time { return now }
+
+	// 1. First GetGroupStrictRouting bootstraps schema and caches missing row as false for 5s.
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL lock_timeout").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("CREATE SCHEMA IF NOT EXISTS company_codex").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+	mock.ExpectQuery("SELECT strict_session_routing_enabled").
+		WithArgs(int64(7)).
+		WillReturnError(sql.ErrNoRows)
+
+	enabled, err := store.GetGroupStrictRouting(context.Background(), 7)
+	require.NoError(t, err)
+	require.False(t, enabled)
+
+	// 2. Repeated read within 5s hits memory cache with zero SQL queries.
+	now = now.Add(2 * time.Second)
+	enabled, err = store.GetGroupStrictRouting(context.Background(), 7)
+	require.NoError(t, err)
+	require.False(t, enabled)
+
+	// 3. SetGroupStrictRouting(true) upserts row and updates cache immediately.
+	mock.ExpectExec("INSERT INTO company_codex.group_policies").
+		WithArgs(int64(7), true, now).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	require.NoError(t, store.SetGroupStrictRouting(context.Background(), 7, true))
+
+	enabled, err = store.GetGroupStrictRouting(context.Background(), 7)
+	require.NoError(t, err)
+	require.True(t, enabled)
+
+	// 4. After TTL expires, DB outage returns stale true alongside ErrStoreUnavailable so strict groups fail closed.
+	now = now.Add(6 * time.Second)
+	mock.ExpectQuery("SELECT strict_session_routing_enabled").
+		WithArgs(int64(7)).
+		WillReturnError(sql.ErrConnDone)
+	staleEnabled, err := store.GetGroupStrictRouting(context.Background(), 7)
+	require.ErrorIs(t, err, ErrStoreUnavailable)
+	require.True(t, staleEnabled)
+
+	// 5. Batch ListGroupStrictRouting deduplicates IDs and uses pq.Array.
+	mock.ExpectQuery("SELECT group_id, strict_session_routing_enabled").
+		WithArgs(pq.Array([]int64{7, 8})).
+		WillReturnRows(sqlmock.NewRows([]string{"group_id", "strict_session_routing_enabled"}).
+			AddRow(int64(7), true).
+			AddRow(int64(8), false))
+	policies, err := store.ListGroupStrictRouting(context.Background(), []int64{7, 8, 7, 0})
+	require.NoError(t, err)
+	require.Equal(t, map[int64]bool{7: true}, policies)
+
+	// 6. DeleteGroupPolicy removes row and clears cache entry.
+	mock.ExpectExec("DELETE FROM company_codex.group_policies").
+		WithArgs(int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	require.NoError(t, store.DeleteGroupPolicy(context.Background(), 7))
+
+	mock.ExpectQuery("SELECT strict_session_routing_enabled").
+		WithArgs(int64(7)).
+		WillReturnError(sql.ErrNoRows)
+	enabled, err = store.GetGroupStrictRouting(context.Background(), 7)
+	require.NoError(t, err)
+	require.False(t, enabled)
 
 	require.NoError(t, mock.ExpectationsWereMet())
 }

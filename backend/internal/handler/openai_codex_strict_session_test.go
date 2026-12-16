@@ -177,6 +177,18 @@ func (u *codexStrictRecordingUpstream) calls() []int64 {
 	return append([]int64(nil), u.accountCalls...)
 }
 
+type codexStrictUserRepoStub struct {
+	service.UserRepository
+}
+
+func (r *codexStrictUserRepoStub) GetByID(_ context.Context, id int64) (*service.User, error) {
+	return &service.User{
+		ID:      id,
+		Status:  service.StatusActive,
+		Balance: 100,
+	}, nil
+}
+
 func newCodexStrictHandlerFixture(t *testing.T, runMode string, strictEnabled bool, accounts []service.Account, upstream service.HTTPUpstream) (*OpenAIGatewayHandler, *codexsessionroute.MemoryStore) {
 	t.Helper()
 	cfg := &config.Config{RunMode: runMode}
@@ -196,7 +208,7 @@ func newCodexStrictHandlerFixture(t *testing.T, runMode string, strictEnabled bo
 	restoreStore := codexsessionroute.SetStoreForTest(store)
 	t.Cleanup(restoreStore)
 
-	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	billing := service.NewBillingCacheService(nil, &codexStrictUserRepoStub{}, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 
 	accountRepo := &codexStrictAccountRepoStub{accounts: accounts}
@@ -476,4 +488,90 @@ func TestOpenAIResponses_CodexStrictBlocksCrossAccountFailoverAndUnboundContinua
 	require.Equal(t, http.StatusOK, recLegacy.Code, recLegacy.Body.String())
 	require.Contains(t, upstreamLegacy.calls(), int64(14))
 	require.Contains(t, upstreamLegacy.calls(), int64(24))
+}
+
+func TestOpenAIResponses_CodexStrictPerGroupSwitchOverridesGlobalOff(t *testing.T) {
+	strictGroupID := int64(31)
+	normalGroupID := int64(32)
+	accounts := []service.Account{
+		{
+			ID: 14, Name: "strict-a", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 1,
+			GroupIDs:    []int64{strictGroupID},
+			Credentials: map[string]any{"access_token": "tok-a"},
+		},
+		{
+			ID: 24, Name: "strict-b", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 2,
+			GroupIDs:    []int64{strictGroupID},
+			Credentials: map[string]any{"access_token": "tok-b"},
+		},
+		{
+			ID: 34, Name: "normal-a", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 1,
+			GroupIDs:    []int64{normalGroupID},
+			Credentials: map[string]any{"access_token": "tok-c"},
+		},
+		{
+			ID: 44, Name: "normal-b", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 2,
+			GroupIDs:    []int64{normalGroupID},
+			Credentials: map[string]any{"access_token": "tok-d"},
+		},
+	}
+
+	upstream := &codexStrictRecordingUpstream{
+		responseByAcc: func(accountID int64) (*http.Response, error) {
+			if accountID == 14 || accountID == 34 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"server_error","code":"server_is_overloaded","message":"overloaded"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","model":"gpt-5.3-codex","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			}, nil
+		},
+	}
+
+	// Global switch is OFF, only strictGroupID opts in at the group level.
+	h, store := newCodexStrictHandlerFixture(t, config.RunModeStandard, false, accounts, upstream)
+	require.NoError(t, store.SetGroupStrictRouting(context.Background(), strictGroupID, true))
+
+	// 1. Strict group rejects unbound legacy continuation with 409 before hitting upstream.
+	cStrictOld, recStrictOld := newCodexStrictResponsesGinContext(
+		t, strictGroupID, 101,
+		map[string]string{"session-id": "group-strict-old"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}`,
+	)
+	h.Responses(cStrictOld)
+	require.Equal(t, http.StatusConflict, recStrictOld.Code, recStrictOld.Body.String())
+	require.Equal(t, codexSessionRouteRequiredCode, gjson.GetBytes(recStrictOld.Body.Bytes(), "error.code").String())
+	require.Empty(t, upstream.calls())
+
+	// 2. Strict group Turn-1 hits account 14, gets 503, and does NOT fail over to account 24.
+	cStrictNew, recStrictNew := newCodexStrictResponsesGinContext(
+		t, strictGroupID, 101,
+		map[string]string{"session-id": "group-strict-new"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hello"}]}`,
+	)
+	h.Responses(cStrictNew)
+	require.NotEqual(t, http.StatusOK, recStrictNew.Code)
+	for _, calledAcc := range upstream.calls() {
+		require.Equal(t, int64(14), calledAcc)
+	}
+
+	// 3. Normal group (group switch OFF, global OFF) allows old conversation AND fails over 34 -> 44.
+	cNormalOld, recNormalOld := newCodexStrictResponsesGinContext(
+		t, normalGroupID, 202,
+		map[string]string{"session-id": "group-normal-old"},
+		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}`,
+	)
+	h.Responses(cNormalOld)
+	require.Equal(t, http.StatusOK, recNormalOld.Code, recNormalOld.Body.String())
+	require.Contains(t, upstream.calls(), int64(34))
+	require.Contains(t, upstream.calls(), int64(44))
 }
