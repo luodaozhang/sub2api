@@ -14,17 +14,19 @@ import (
 )
 
 const (
-	codexSessionRouteRequiredCode     = "codex_session_route_required"
-	codexSessionRouteConflictCode     = "codex_session_route_conflict"
-	codexSessionIdentityMismatchCode  = "codex_session_identity_mismatch"
-	codexSessionRouteUnavailableCode  = "codex_session_route_unavailable"
-	codexPinnedAccountUnavailableCode = "codex_pinned_account_unavailable"
-	codexMaxClaimConvergenceRetries   = 2
-	codexPinnedAccountUnavailableMsg  = "The Codex account pinned to this conversation is temporarily unavailable. Please retry later or start a new conversation."
-	codexSessionRouteRequiredMsg      = "Strict Codex session routing is enabled: this conversation has no active route binding. Please start a new conversation."
-	codexSessionRouteConflictMsg      = "This Codex session is already bound to a different API key. Please start a new conversation."
-	codexSessionIdentityMismatchMsg   = "This Codex session is already bound to a different client installation. Please start a new conversation."
-	codexSessionRouteUnavailableMsg   = "Codex session route store is temporarily unavailable. Please retry later."
+	codexSessionRouteRequiredCode      = "codex_session_route_required"
+	codexSessionRouteConflictCode      = "codex_session_route_conflict"
+	codexSessionIdentityMismatchCode   = "codex_session_identity_mismatch"
+	codexSessionRouteUnavailableCode   = "codex_session_route_unavailable"
+	codexPinnedAccountUnavailableCode  = "codex_pinned_account_unavailable"
+	codexStrictEndpointUnsupportedCode = "codex_strict_endpoint_unsupported"
+	codexMaxClaimConvergenceRetries    = 2
+	codexPinnedAccountUnavailableMsg   = "The Codex account pinned to this conversation is temporarily unavailable. Please retry later or start a new conversation."
+	codexSessionRouteRequiredMsg       = "Strict Codex session routing is enabled: this conversation has no active route binding. Please start a new conversation."
+	codexSessionRouteConflictMsg       = "This Codex session is already bound to a different API key. Please start a new conversation."
+	codexSessionIdentityMismatchMsg    = "This Codex session is already bound to a different client installation. Please start a new conversation."
+	codexSessionRouteUnavailableMsg    = "Codex session route store is temporarily unavailable. Please retry later."
+	codexStrictEndpointUnsupportedMsg  = "Strict Codex session routing is enabled for this group: only /v1/responses is supported. Please switch your client to the Responses API."
 )
 
 type codexStrictSessionReject struct {
@@ -45,20 +47,18 @@ type codexStrictSessionState struct {
 	claimRetries    int
 }
 
-func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
+func (h *OpenAIGatewayHandler) isCodexStrictSessionActive(
 	ctx context.Context,
 	c *gin.Context,
 	apiKey *service.APIKey,
 	requestPlatform string,
-	previousResponseID string,
-	body []byte,
 	reqLog *zap.Logger,
-) (codexStrictSessionState, string, *codexStrictSessionReject) {
+) (bool, int64, *codexStrictSessionReject) {
 	if h == nil || h.gatewayService == nil || apiKey == nil {
-		return codexStrictSessionState{}, "", nil
+		return false, 0, nil
 	}
 	if requestPlatform != service.PlatformOpenAI || compositePoolAttemptPolicyApplies(c, apiKey) {
-		return codexStrictSessionState{}, "", nil
+		return false, 0, nil
 	}
 
 	groupID := int64(0)
@@ -78,7 +78,7 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 				)
 			}
 			if groupEnabled || globalEnabled {
-				return codexStrictSessionState{active: true, groupID: groupID, apiKeyID: apiKey.ID}, "", &codexStrictSessionReject{
+				return true, groupID, &codexStrictSessionReject{
 					status:   http.StatusServiceUnavailable,
 					errType:  "api_error",
 					code:     codexSessionRouteUnavailableCode,
@@ -89,6 +89,67 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 		}
 	}
 	if !groupEnabled && (!globalEnabled || !h.gatewayService.GroupHasOpenAIOAuthAccount(ctx, apiKey.GroupID)) {
+		return false, groupID, nil
+	}
+	return true, groupID, nil
+}
+
+func (h *OpenAIGatewayHandler) rejectNonResponsesWhenCodexStrictActive(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	requestPlatform string,
+	endpoint string,
+	anthropicFormat bool,
+	reqLog *zap.Logger,
+) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	active, groupID, reject := h.isCodexStrictSessionActive(c.Request.Context(), c, apiKey, requestPlatform, reqLog)
+	if reject == nil {
+		if !active {
+			return false
+		}
+		reject = &codexStrictSessionReject{
+			status:  http.StatusBadRequest,
+			errType: "invalid_request_error",
+			code:    codexStrictEndpointUnsupportedCode,
+			message: codexStrictEndpointUnsupportedMsg,
+		}
+	}
+	if reqLog != nil {
+		reqLog.Warn("openai.codex_strict_endpoint_rejected",
+			zap.Int64("group_id", groupID),
+			zap.String("endpoint", endpoint),
+			zap.String("code", reject.code),
+			zap.Int("status", reject.status),
+		)
+	}
+	if reject.status == http.StatusServiceUnavailable {
+		markOpsRoutingCapacityLimited(c)
+	}
+	if anthropicFormat {
+		h.anthropicErrorResponse(c, reject.status, reject.errType, reject.message)
+	} else {
+		h.handleStreamingAwareErrorWithCode(c, reject.status, reject.errType, reject.code, reject.message, false, false)
+	}
+	return true
+}
+
+func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
+	ctx context.Context,
+	c *gin.Context,
+	apiKey *service.APIKey,
+	requestPlatform string,
+	previousResponseID string,
+	body []byte,
+	reqLog *zap.Logger,
+) (codexStrictSessionState, string, *codexStrictSessionReject) {
+	active, groupID, policyReject := h.isCodexStrictSessionActive(ctx, c, apiKey, requestPlatform, reqLog)
+	if policyReject != nil {
+		return codexStrictSessionState{active: true, groupID: groupID, apiKeyID: apiKey.ID}, "", policyReject
+	}
+	if !active {
 		return codexStrictSessionState{}, "", nil
 	}
 	session := service.ResolveOpenAICodexStrictSession(c, body)
@@ -129,10 +190,12 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 	}
 
 	// No active route exists for this session: reject any continuation/old
-	// conversation before touching any upstream account.
+	// conversation before touching any upstream account. Use HTTP 400 (not 409)
+	// so Codex CLI/Desktop treats it as a non-retryable InvalidRequest instead
+	// of triggering 5x Reconnecting backoff loops.
 	if service.IsOpenAICodexContinuationRequest(c, previousResponseID, body) {
 		return state, session.SessionHash, &codexStrictSessionReject{
-			status:   http.StatusConflict,
+			status:   http.StatusBadRequest,
 			errType:  "invalid_request_error",
 			code:     codexSessionRouteRequiredCode,
 			message:  codexSessionRouteRequiredMsg,
@@ -174,7 +237,7 @@ func validateCodexStrictRouteOwner(route *codexsessionroute.Route, apiKeyID int6
 	}
 	if route.APIKeyID != apiKeyID {
 		return &codexStrictSessionReject{
-			status:   http.StatusConflict,
+			status:   http.StatusBadRequest,
 			errType:  "invalid_request_error",
 			code:     codexSessionRouteConflictCode,
 			message:  codexSessionRouteConflictMsg,
@@ -183,7 +246,7 @@ func validateCodexStrictRouteOwner(route *codexsessionroute.Route, apiKeyID int6
 	}
 	if route.IdentityHash != "" && identityHash != "" && route.IdentityHash != identityHash {
 		return &codexStrictSessionReject{
-			status:   http.StatusConflict,
+			status:   http.StatusBadRequest,
 			errType:  "invalid_request_error",
 			code:     codexSessionIdentityMismatchCode,
 			message:  codexSessionIdentityMismatchMsg,
