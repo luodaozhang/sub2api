@@ -1007,7 +1007,7 @@ export default {
         privacySetOnly: '仅允许隐私保护已设置的账号',
         privacySetOnlyEnabled: '已启用 — Privacy 未设置的账号将被排除',
         codexStrictSessionRouting: 'Codex 严格会话路由',
-        codexStrictSessionRoutingEnabled: '已启用，本分组强制执行持久化会话路由、禁止跨号重试并拒绝未建表旧对话',
+        codexStrictSessionRoutingEnabled: '已启用，本分组仅允许 /v1/responses，强制持久化会话路由、禁止跨号重试并拒绝未建表旧对话',
         codexStrictSessionRoutingDisabled: '未启用（全局关闭时本分组不生效；若全局已开启且含 OAuth 账号则跟随全局）',
         disabled: '未启用'
       },

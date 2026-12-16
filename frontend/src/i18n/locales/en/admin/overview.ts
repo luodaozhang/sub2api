@@ -910,7 +910,7 @@ export default {
         privacySetOnly: 'Only allow accounts with privacy protection set',
         privacySetOnlyEnabled: 'Enabled — accounts with unset Privacy will be excluded',
         codexStrictSessionRouting: 'Strict Codex session routing',
-        codexStrictSessionRoutingEnabled: 'Enabled for this group: persists session bindings, blocks cross-account failover, and rejects unbound legacy continuations',
+        codexStrictSessionRoutingEnabled: 'Enabled for this group: restricts traffic to /v1/responses, persists session bindings, blocks cross-account failover, and rejects unbound legacy continuations',
         codexStrictSessionRoutingDisabled: 'Disabled (inactive while global switch is off; follows global switch if enabled globally and group has OAuth accounts)',
         disabled: 'Disabled'
       },

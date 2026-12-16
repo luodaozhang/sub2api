@@ -312,12 +312,12 @@ func TestCodexStrictSession_PrepareAndClaimLifecycle(t *testing.T) {
 	require.Nil(t, rej)
 	require.False(t, st.active)
 
-	// 2. Unbound old conversation (assistant history without route table entry) is rejected with 409.
+	// 2. Unbound old conversation (assistant history without route table entry) is rejected with 400 (non-retryable in Codex).
 	oldBody := []byte(`{"model":"gpt-5.3-codex","input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old reply"},{"role":"user","content":"continue"}]}`)
 	cOld, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{"session-id": "legacy-thread-99"}, string(oldBody))
 	_, _, rej = h.prepareCodexStrictSession(context.Background(), cOld, oauthKey, service.PlatformOpenAI, "", oldBody, zap.NewNop())
 	require.NotNil(t, rej)
-	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, http.StatusBadRequest, rej.status)
 	require.Equal(t, codexSessionRouteRequiredCode, rej.code)
 
 	// 3. Brand-new Turn-1 conversation is allowed and claims route atomically.
@@ -348,21 +348,21 @@ func TestCodexStrictSession_PrepareAndClaimLifecycle(t *testing.T) {
 	require.True(t, st2.active)
 	require.Equal(t, int64(14), st2.pinnedAccountID)
 
-	// 5. Cross-API-key collision on bound session is rejected with 409 codex_session_route_conflict.
+	// 5. Cross-API-key collision on bound session is rejected with 400 codex_session_route_conflict.
 	cWrongKey, _ := newCodexStrictResponsesGinContext(t, groupOAuth, otherKey.ID, map[string]string{"session-id": "fresh-thread-1"}, string(turn1Body))
 	_, _, rej = h.prepareCodexStrictSession(context.Background(), cWrongKey, otherKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
 	require.NotNil(t, rej)
-	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, http.StatusBadRequest, rej.status)
 	require.Equal(t, codexSessionRouteConflictCode, rej.code)
 
-	// 6. Cross-installation collision on bound session is rejected with 409 codex_session_identity_mismatch.
+	// 6. Cross-installation collision on bound session is rejected with 400 codex_session_identity_mismatch.
 	cWrongInstall, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
 		"session-id":              "fresh-thread-1",
 		"x-codex-installation-id": "dev-laptop-B",
 	}, string(turn1Body))
 	_, _, rej = h.prepareCodexStrictSession(context.Background(), cWrongInstall, oauthKey, service.PlatformOpenAI, "", turn1Body, zap.NewNop())
 	require.NotNil(t, rej)
-	require.Equal(t, http.StatusConflict, rej.status)
+	require.Equal(t, http.StatusBadRequest, rej.status)
 	require.Equal(t, codexSessionIdentityMismatchCode, rej.code)
 
 	// 7. Subagent child thread inherits parent session's pinned account (14).
@@ -390,12 +390,12 @@ func TestCodexStrictSession_PrepareAndClaimLifecycle(t *testing.T) {
 	require.True(t, retryPinned, "CAS loser picking another account must converge onto the winning account")
 	require.Equal(t, int64(14), loserState.pinnedAccountID)
 
-	// 8b. WS response.create envelope with unbound assistant history is rejected with PolicyViolation.
+	// 8b. WS response.create envelope with unbound assistant history is rejected with 400 + PolicyViolation.
 	wsOldBody := []byte(`{"type":"response.create","response":{"model":"gpt-5.3-codex","client_metadata":{"x-codex-turn-metadata":"{\"session_id\":\"ws-old-sess\"}"},"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}}`)
 	cWSOld, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, nil, string(wsOldBody))
 	_, _, wsRej := h.prepareCodexStrictSession(context.Background(), cWSOld, oauthKey, service.PlatformOpenAI, "", wsOldBody, zap.NewNop())
 	require.NotNil(t, wsRej)
-	require.Equal(t, http.StatusConflict, wsRej.status)
+	require.Equal(t, http.StatusBadRequest, wsRej.status)
 	require.Equal(t, codexSessionRouteRequiredCode, wsRej.code)
 
 	// 9. Store unavailable fails closed with 503 when strict mode is ON.
@@ -449,7 +449,7 @@ func TestOpenAIResponses_CodexStrictBlocksCrossAccountFailoverAndUnboundContinua
 	}
 
 	// Strict mode ON:
-	// (a) Unbound continuation is rejected with 409 before any upstream call.
+	// (a) Unbound continuation is rejected with 400 before any upstream call.
 	upstreamStrict := newUpstream()
 	hStrict, _ := newCodexStrictHandlerFixture(t, config.RunModeSimple, true, oauthAccounts, upstreamStrict)
 	cOld, recOld := newCodexStrictResponsesGinContext(
@@ -458,7 +458,7 @@ func TestOpenAIResponses_CodexStrictBlocksCrossAccountFailoverAndUnboundContinua
 		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}`,
 	)
 	hStrict.Responses(cOld)
-	require.Equal(t, http.StatusConflict, recOld.Code, recOld.Body.String())
+	require.Equal(t, http.StatusBadRequest, recOld.Code, recOld.Body.String())
 	require.Equal(t, codexSessionRouteRequiredCode, gjson.GetBytes(recOld.Body.Bytes(), "error.code").String())
 	require.Empty(t, upstreamStrict.calls(), "unbound continuation must not hit any upstream account")
 
@@ -541,14 +541,14 @@ func TestOpenAIResponses_CodexStrictPerGroupSwitchOverridesGlobalOff(t *testing.
 	h, store := newCodexStrictHandlerFixture(t, config.RunModeStandard, false, accounts, upstream)
 	require.NoError(t, store.SetGroupStrictRouting(context.Background(), strictGroupID, true))
 
-	// 1. Strict group rejects unbound legacy continuation with 409 before hitting upstream.
+	// 1. Strict group rejects unbound legacy continuation with 400 before hitting upstream.
 	cStrictOld, recStrictOld := newCodexStrictResponsesGinContext(
 		t, strictGroupID, 101,
 		map[string]string{"session-id": "group-strict-old"},
 		`{"model":"gpt-5.3-codex","stream":false,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"old"}]}`,
 	)
 	h.Responses(cStrictOld)
-	require.Equal(t, http.StatusConflict, recStrictOld.Code, recStrictOld.Body.String())
+	require.Equal(t, http.StatusBadRequest, recStrictOld.Code, recStrictOld.Body.String())
 	require.Equal(t, codexSessionRouteRequiredCode, gjson.GetBytes(recStrictOld.Body.Bytes(), "error.code").String())
 	require.Empty(t, upstream.calls())
 
@@ -574,4 +574,125 @@ func TestOpenAIResponses_CodexStrictPerGroupSwitchOverridesGlobalOff(t *testing.
 	require.Equal(t, http.StatusOK, recNormalOld.Code, recNormalOld.Body.String())
 	require.Contains(t, upstream.calls(), int64(34))
 	require.Contains(t, upstream.calls(), int64(44))
+}
+
+func newCodexStrictEndpointGinContext(t *testing.T, path string, groupID int64, apiKeyID int64, allowMessagesDispatch bool, body string) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	c.Request = req
+	gid := groupID
+	apiKey := &service.APIKey{
+		ID:      apiKeyID,
+		UserID:  100,
+		GroupID: &gid,
+		Group: &service.Group{
+			ID:                    groupID,
+			Platform:              service.PlatformOpenAI,
+			AllowMessagesDispatch: allowMessagesDispatch,
+		},
+		User: &service.User{
+			ID:     100,
+			Status: service.StatusActive,
+		},
+	}
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{
+		UserID:      100,
+		Concurrency: 0,
+	})
+	return c, rec
+}
+
+func TestOpenAIChatCompletionsAndMessages_CodexStrictRejectsNonResponsesEndpoints(t *testing.T) {
+	strictOAuthGroup := int64(41)
+	normalOAuthGroup := int64(42)
+	pureAPIKeyGroup := int64(43)
+	accounts := []service.Account{
+		{
+			ID: 14, Name: "oauth-strict", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{strictOAuthGroup},
+			Credentials: map[string]any{"access_token": "tok-a"},
+		},
+		{
+			ID: 24, Name: "oauth-normal", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{normalOAuthGroup},
+			Credentials: map[string]any{"access_token": "tok-b"},
+		},
+		{
+			ID: 34, Name: "apikey-only", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, GroupIDs: []int64{pureAPIKeyGroup},
+			Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+		},
+	}
+
+	okUpstream := func() *codexStrictRecordingUpstream {
+		return &codexStrictRecordingUpstream{
+			responseByAcc: func(_ int64) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","model":"gpt-5.3-codex","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+				}, nil
+			},
+		}
+	}
+
+	chatBody := `{"model":"gpt-5.3-codex","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	messagesBody := `{"model":"gpt-5.3-codex","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hi"}]}`
+
+	// 1. Global OFF + per-group strict ON on strictOAuthGroup: rejects /v1/chat/completions and /v1/messages with 400 and zero upstream calls.
+	upstream1 := okUpstream()
+	hGroup, storeGroup := newCodexStrictHandlerFixture(t, config.RunModeStandard, false, accounts, upstream1)
+	require.NoError(t, storeGroup.SetGroupStrictRouting(context.Background(), strictOAuthGroup, true))
+
+	cChatStrict, recChatStrict := newCodexStrictEndpointGinContext(t, "/v1/chat/completions", strictOAuthGroup, 101, true, chatBody)
+	hGroup.ChatCompletions(cChatStrict)
+	require.Equal(t, http.StatusBadRequest, recChatStrict.Code, recChatStrict.Body.String())
+	require.Equal(t, codexStrictEndpointUnsupportedCode, gjson.GetBytes(recChatStrict.Body.Bytes(), "error.code").String())
+	require.Empty(t, upstream1.calls())
+
+	cMsgStrict, recMsgStrict := newCodexStrictEndpointGinContext(t, "/v1/messages", strictOAuthGroup, 101, true, messagesBody)
+	hGroup.Messages(cMsgStrict)
+	require.Equal(t, http.StatusBadRequest, recMsgStrict.Code, recMsgStrict.Body.String())
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(recMsgStrict.Body.Bytes(), "error.type").String())
+	require.Contains(t, gjson.GetBytes(recMsgStrict.Body.Bytes(), "error.message").String(), "/v1/responses")
+	require.Empty(t, upstream1.calls())
+
+	// Normal group (strict OFF) is untouched and forwards /v1/chat/completions and /v1/messages to upstream.
+	cChatNormal, recChatNormal := newCodexStrictEndpointGinContext(t, "/v1/chat/completions", normalOAuthGroup, 102, true, chatBody)
+	hGroup.ChatCompletions(cChatNormal)
+	require.NotEqual(t, http.StatusBadRequest, recChatNormal.Code, recChatNormal.Body.String())
+	require.Contains(t, upstream1.calls(), int64(24))
+
+	// 2. Global ON: rejects /v1/chat/completions and /v1/messages on OAuth group, but allows pure API-key group.
+	upstream2 := okUpstream()
+	hGlobal, _ := newCodexStrictHandlerFixture(t, config.RunModeStandard, true, accounts, upstream2)
+
+	cChatGlobalOAuth, recChatGlobalOAuth := newCodexStrictEndpointGinContext(t, "/v1/chat/completions", normalOAuthGroup, 103, true, chatBody)
+	hGlobal.ChatCompletions(cChatGlobalOAuth)
+	require.Equal(t, http.StatusBadRequest, recChatGlobalOAuth.Code, recChatGlobalOAuth.Body.String())
+	require.Equal(t, codexStrictEndpointUnsupportedCode, gjson.GetBytes(recChatGlobalOAuth.Body.Bytes(), "error.code").String())
+	require.Empty(t, upstream2.calls())
+
+	cMsgGlobalOAuth, recMsgGlobalOAuth := newCodexStrictEndpointGinContext(t, "/v1/messages", normalOAuthGroup, 103, true, messagesBody)
+	hGlobal.Messages(cMsgGlobalOAuth)
+	require.Equal(t, http.StatusBadRequest, recMsgGlobalOAuth.Code, recMsgGlobalOAuth.Body.String())
+	require.Empty(t, upstream2.calls())
+
+	cChatPureAPIKey, recChatPureAPIKey := newCodexStrictEndpointGinContext(t, "/v1/chat/completions", pureAPIKeyGroup, 104, true, chatBody)
+	hGlobal.ChatCompletions(cChatPureAPIKey)
+	require.NotEqual(t, http.StatusBadRequest, recChatPureAPIKey.Code, recChatPureAPIKey.Body.String())
+	require.Contains(t, upstream2.calls(), int64(34))
+
+	// 3. Global ON still deterministically rejects /v1/chat/completions on OAuth groups with 400 even if route store is nil.
+	restoreNil := codexsessionroute.SetStoreForTest(nil)
+	defer restoreNil()
+	cChatStoreDown, recChatStoreDown := newCodexStrictEndpointGinContext(t, "/v1/chat/completions", normalOAuthGroup, 105, true, chatBody)
+	hGlobal.ChatCompletions(cChatStoreDown)
+	require.Equal(t, http.StatusBadRequest, recChatStoreDown.Code, recChatStoreDown.Body.String())
+	require.Equal(t, codexStrictEndpointUnsupportedCode, gjson.GetBytes(recChatStoreDown.Body.Bytes(), "error.code").String())
 }
