@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexsessionroute"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -21,6 +23,76 @@ const (
 	openAICodexGroupOAuthDBTimeout   = 2 * time.Second
 	openAICodexStrictPinnedLayerName = "codex_strict_pinned"
 )
+
+type cachedOpenAICodexStrictRoutingSetting struct {
+	enabled   bool
+	expiresAt int64
+}
+
+var (
+	openAICodexStrictRoutingSettingCache atomic.Value // *cachedOpenAICodexStrictRoutingSetting
+	openAICodexStrictRoutingSettingSF    singleflight.Group
+)
+
+func setOpenAICodexStrictSessionRoutingSettingCache(enabled bool) {
+	openAICodexStrictRoutingSettingSF.Forget(SettingKeyOpenAICodexStrictSessionRoutingEnabled)
+	openAICodexStrictRoutingSettingCache.Store(&cachedOpenAICodexStrictRoutingSetting{
+		enabled:   enabled,
+		expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
+	})
+}
+
+func (s *OpenAIGatewayService) openAICodexStrictSettingRepo() SettingRepository {
+	if s == nil {
+		return nil
+	}
+	if s.settingService != nil && s.settingService.settingRepo != nil {
+		return s.settingService.settingRepo
+	}
+	if s.rateLimitService != nil && s.rateLimitService.settingService != nil && s.rateLimitService.settingService.settingRepo != nil {
+		return s.rateLimitService.settingService.settingRepo
+	}
+	return nil
+}
+
+// IsOpenAICodexStrictSessionRoutingEnabled reports whether global strict Codex
+// session routing is enabled, independent of openai_advanced_scheduler_enabled.
+func (s *OpenAIGatewayService) IsOpenAICodexStrictSessionRoutingEnabled(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	nowNano := time.Now().UnixNano()
+	if cached, ok := openAICodexStrictRoutingSettingCache.Load().(*cachedOpenAICodexStrictRoutingSetting); ok && cached != nil && nowNano < cached.expiresAt {
+		return cached.enabled
+	}
+	repo := s.openAICodexStrictSettingRepo()
+	if repo == nil {
+		return false
+	}
+	v, _, _ := openAICodexStrictRoutingSettingSF.Do(SettingKeyOpenAICodexStrictSessionRoutingEnabled, func() (any, error) {
+		if cached, ok := openAICodexStrictRoutingSettingCache.Load().(*cachedOpenAICodexStrictRoutingSetting); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
+			return cached.enabled, nil
+		}
+		loadCtx := context.Background()
+		if ctx != nil {
+			loadCtx = context.WithoutCancel(ctx)
+		}
+		queryCtx, cancel := context.WithTimeout(loadCtx, openAIAdvancedSchedulerSettingDBTimeout)
+		defer cancel()
+		raw, err := repo.GetValue(queryCtx, SettingKeyOpenAICodexStrictSessionRoutingEnabled)
+		enabled := false
+		if err == nil {
+			enabled = strings.EqualFold(strings.TrimSpace(raw), "true")
+		}
+		openAICodexStrictRoutingSettingCache.Store(&cachedOpenAICodexStrictRoutingSetting{
+			enabled:   enabled,
+			expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
+		})
+		return enabled, nil
+	})
+	enabled, _ := v.(bool)
+	return enabled
+}
 
 // ErrCodexPinnedAccountUnavailable indicates that a Codex session is pinned to a
 // specific upstream account under strict session routing and that account cannot

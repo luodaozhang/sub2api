@@ -45,26 +45,24 @@ const (
 )
 
 type cachedOpenAIAdvancedSchedulerSetting struct {
-	lowUpstreamRatePriorityEnabled   bool
-	oauthSchedulingRateMultiplier    *float64
-	enabled                          bool
-	stickyWeightedEnabled            bool
-	codexStrictSessionRoutingEnabled bool
-	subscriptionPriorityEnabled      bool
-	lbTopKOverride                   int
-	weightOverrides                  map[string]float64
-	expiresAt                        int64
+	lowUpstreamRatePriorityEnabled bool
+	oauthSchedulingRateMultiplier  *float64
+	enabled                        bool
+	stickyWeightedEnabled          bool
+	subscriptionPriorityEnabled    bool
+	lbTopKOverride                 int
+	weightOverrides                map[string]float64
+	expiresAt                      int64
 }
 
 type openAIAdvancedSchedulerRuntimeSettings struct {
-	lowUpstreamRatePriorityEnabled   bool
-	oauthSchedulingRateMultiplier    *float64
-	enabled                          bool
-	stickyWeightedEnabled            bool
-	codexStrictSessionRoutingEnabled bool
-	subscriptionPriorityEnabled      bool
-	lbTopKOverride                   int
-	weightOverrides                  map[string]float64
+	lowUpstreamRatePriorityEnabled bool
+	oauthSchedulingRateMultiplier  *float64
+	enabled                        bool
+	stickyWeightedEnabled          bool
+	subscriptionPriorityEnabled    bool
+	lbTopKOverride                 int
+	weightOverrides                map[string]float64
 }
 
 var openAIAdvancedSchedulerSettingCache atomic.Value // *cachedOpenAIAdvancedSchedulerSetting
@@ -1922,30 +1920,23 @@ func (s *defaultOpenAIAccountScheduler) SnapshotMetrics() OpenAIAccountScheduler
 }
 
 func (s *OpenAIGatewayService) openAIAdvancedSchedulerSettingRepo() SettingRepository {
-	if s == nil {
+	if s == nil || s.rateLimitService == nil || s.rateLimitService.settingService == nil {
 		return nil
 	}
-	if s.rateLimitService != nil && s.rateLimitService.settingService != nil && s.rateLimitService.settingService.settingRepo != nil {
-		return s.rateLimitService.settingService.settingRepo
-	}
-	if s.settingService != nil {
-		return s.settingService.settingRepo
-	}
-	return nil
+	return s.rateLimitService.settingService.settingRepo
 }
 
 func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx context.Context) openAIAdvancedSchedulerRuntimeSettings {
 	if cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
 			return openAIAdvancedSchedulerRuntimeSettings{
-				lowUpstreamRatePriorityEnabled:   cached.lowUpstreamRatePriorityEnabled,
-				oauthSchedulingRateMultiplier:    cached.oauthSchedulingRateMultiplier,
-				enabled:                          cached.enabled,
-				stickyWeightedEnabled:            cached.stickyWeightedEnabled,
-				codexStrictSessionRoutingEnabled: cached.codexStrictSessionRoutingEnabled,
-				subscriptionPriorityEnabled:      cached.subscriptionPriorityEnabled,
-				lbTopKOverride:                   cached.lbTopKOverride,
-				weightOverrides:                  cloneOpenAIAdvancedSchedulerWeightOverrides(cached.weightOverrides),
+				lowUpstreamRatePriorityEnabled: cached.lowUpstreamRatePriorityEnabled,
+				oauthSchedulingRateMultiplier:  cached.oauthSchedulingRateMultiplier,
+				enabled:                        cached.enabled,
+				stickyWeightedEnabled:          cached.stickyWeightedEnabled,
+				subscriptionPriorityEnabled:    cached.subscriptionPriorityEnabled,
+				lbTopKOverride:                 cached.lbTopKOverride,
+				weightOverrides:                cloneOpenAIAdvancedSchedulerWeightOverrides(cached.weightOverrides),
 			}
 		}
 	}
@@ -1954,14 +1945,13 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		if cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return openAIAdvancedSchedulerRuntimeSettings{
-					lowUpstreamRatePriorityEnabled:   cached.lowUpstreamRatePriorityEnabled,
-					oauthSchedulingRateMultiplier:    cached.oauthSchedulingRateMultiplier,
-					enabled:                          cached.enabled,
-					stickyWeightedEnabled:            cached.stickyWeightedEnabled,
-					codexStrictSessionRoutingEnabled: cached.codexStrictSessionRoutingEnabled,
-					subscriptionPriorityEnabled:      cached.subscriptionPriorityEnabled,
-					lbTopKOverride:                   cached.lbTopKOverride,
-					weightOverrides:                  cloneOpenAIAdvancedSchedulerWeightOverrides(cached.weightOverrides),
+					lowUpstreamRatePriorityEnabled: cached.lowUpstreamRatePriorityEnabled,
+					oauthSchedulingRateMultiplier:  cached.oauthSchedulingRateMultiplier,
+					enabled:                        cached.enabled,
+					stickyWeightedEnabled:          cached.stickyWeightedEnabled,
+					subscriptionPriorityEnabled:    cached.subscriptionPriorityEnabled,
+					lbTopKOverride:                 cached.lbTopKOverride,
+					weightOverrides:                cloneOpenAIAdvancedSchedulerWeightOverrides(cached.weightOverrides),
 				}, nil
 			}
 		}
@@ -1970,7 +1960,6 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		oauthSchedulingRateMultiplier := parseOpenAIOAuthSchedulingRateMultiplier(nil)
 		enabled := false
 		stickyWeightedEnabled := false
-		codexStrictSessionRoutingEnabled := false
 		subscriptionPriorityEnabled := false
 		lbTopKOverride := 0
 		weightOverrides := map[string]float64{}
@@ -1983,7 +1972,6 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 				oauthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(values)
 				enabled = strings.EqualFold(strings.TrimSpace(values[openAIAdvancedSchedulerSettingKey]), "true")
 				stickyWeightedEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled]), "true")
-				codexStrictSessionRoutingEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAICodexStrictSessionRoutingEnabled]), "true")
 				subscriptionPriorityEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled]), "true")
 				lbTopKOverride = parsePositiveIntOverride(values[SettingKeyOpenAIAdvancedSchedulerLBTopK])
 				weightOverrides = parseOpenAIAdvancedSchedulerWeightOverrides(values)
@@ -2001,7 +1989,6 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 				oauthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(fallbackValues)
 				enabled = strings.EqualFold(strings.TrimSpace(fallbackValues[openAIAdvancedSchedulerSettingKey]), "true")
 				stickyWeightedEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled]), "true")
-				codexStrictSessionRoutingEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAICodexStrictSessionRoutingEnabled]), "true")
 				subscriptionPriorityEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled]), "true")
 				lbTopKOverride = parsePositiveIntOverride(fallbackValues[SettingKeyOpenAIAdvancedSchedulerLBTopK])
 				weightOverrides = parseOpenAIAdvancedSchedulerWeightOverrides(fallbackValues)
@@ -2009,25 +1996,23 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		}
 
 		openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
-			lowUpstreamRatePriorityEnabled:   lowUpstreamRatePriorityEnabled,
-			oauthSchedulingRateMultiplier:    oauthSchedulingRateMultiplier,
-			enabled:                          enabled,
-			stickyWeightedEnabled:            stickyWeightedEnabled,
-			codexStrictSessionRoutingEnabled: codexStrictSessionRoutingEnabled,
-			subscriptionPriorityEnabled:      subscriptionPriorityEnabled,
-			lbTopKOverride:                   lbTopKOverride,
-			weightOverrides:                  cloneOpenAIAdvancedSchedulerWeightOverrides(weightOverrides),
-			expiresAt:                        time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
+			lowUpstreamRatePriorityEnabled: lowUpstreamRatePriorityEnabled,
+			oauthSchedulingRateMultiplier:  oauthSchedulingRateMultiplier,
+			enabled:                        enabled,
+			stickyWeightedEnabled:          stickyWeightedEnabled,
+			subscriptionPriorityEnabled:    subscriptionPriorityEnabled,
+			lbTopKOverride:                 lbTopKOverride,
+			weightOverrides:                cloneOpenAIAdvancedSchedulerWeightOverrides(weightOverrides),
+			expiresAt:                      time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
 		})
 		return openAIAdvancedSchedulerRuntimeSettings{
-			lowUpstreamRatePriorityEnabled:   lowUpstreamRatePriorityEnabled,
-			oauthSchedulingRateMultiplier:    oauthSchedulingRateMultiplier,
-			enabled:                          enabled,
-			stickyWeightedEnabled:            stickyWeightedEnabled,
-			codexStrictSessionRoutingEnabled: codexStrictSessionRoutingEnabled,
-			subscriptionPriorityEnabled:      subscriptionPriorityEnabled,
-			lbTopKOverride:                   lbTopKOverride,
-			weightOverrides:                  weightOverrides,
+			lowUpstreamRatePriorityEnabled: lowUpstreamRatePriorityEnabled,
+			oauthSchedulingRateMultiplier:  oauthSchedulingRateMultiplier,
+			enabled:                        enabled,
+			stickyWeightedEnabled:          stickyWeightedEnabled,
+			subscriptionPriorityEnabled:    subscriptionPriorityEnabled,
+			lbTopKOverride:                 lbTopKOverride,
+			weightOverrides:                weightOverrides,
 		}, nil
 	})
 
@@ -2053,16 +2038,6 @@ func (s *OpenAIGatewayService) isOpenAIAdvancedSchedulerStickyWeightedEnabled(ct
 	return settings.enabled && settings.stickyWeightedEnabled
 }
 
-// IsOpenAICodexStrictSessionRoutingEnabled reports whether strict Codex session
-// routing is enabled. Unlike sticky weighting, this toggle operates independently
-// of whether the advanced OpenAI scheduler is enabled.
-func (s *OpenAIGatewayService) IsOpenAICodexStrictSessionRoutingEnabled(ctx context.Context) bool {
-	if s == nil {
-		return false
-	}
-	return s.openAIAdvancedSchedulerRuntimeSettings(ctx).codexStrictSessionRoutingEnabled
-}
-
 func (s *OpenAIGatewayService) isOpenAIAdvancedSchedulerSubscriptionPriorityEnabled(ctx context.Context) bool {
 	settings := s.openAIAdvancedSchedulerRuntimeSettings(ctx)
 	return settings.enabled && settings.subscriptionPriorityEnabled
@@ -2074,7 +2049,6 @@ func openAIAdvancedSchedulerRuntimeSettingKeys() []string {
 		SettingKeyOpenAIOAuthSchedulingRateMultiplier,
 		openAIAdvancedSchedulerSettingKey,
 		SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled,
-		SettingKeyOpenAICodexStrictSessionRoutingEnabled,
 		SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled,
 		SettingKeyOpenAIAdvancedSchedulerLBTopK,
 	}
