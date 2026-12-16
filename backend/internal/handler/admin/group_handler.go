@@ -834,6 +834,9 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	if h.isSimpleMode() {
 		sanitizeUpdateGroupRequestForSimpleMode(&req)
 	}
+	if h.rejectUpdateGroupCodexStrictIfUnavailable(c, &req) {
+		return
+	}
 
 	group, err := h.adminService.UpdateGroup(c.Request.Context(), groupID, &service.UpdateGroupInput{
 		Name:                            req.Name,

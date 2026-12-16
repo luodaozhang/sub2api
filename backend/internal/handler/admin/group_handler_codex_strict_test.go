@@ -225,4 +225,12 @@ func TestGroupHandlerCodexStrictFailsLoudlyWhenStoreUnavailable(t *testing.T) {
 	r.ServeHTTP(res, req)
 	require.Equal(t, http.StatusOK, res.Code)
 	require.Len(t, svc.groupsByID, 1)
+
+	// Updating with explicit true fails with 503 BEFORE mutating other group fields.
+	res = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/groups/101", bytes.NewBufferString(`{"name":"renamed-should-not-commit","codex_strict_session_routing_enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(res, req)
+	require.Equal(t, http.StatusServiceUnavailable, res.Code)
+	require.Equal(t, "codex-normal", svc.groupsByID[101].Name)
 }

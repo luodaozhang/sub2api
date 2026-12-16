@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed schema.sql
@@ -265,6 +266,7 @@ type postgresStore struct {
 	lastTouched   map[routeKey]time.Time
 	policyMu      sync.RWMutex
 	groupPolicies map[int64]groupPolicyCacheEntry
+	policySF      singleflight.Group
 	stop          chan struct{}
 	done          chan struct{}
 	closeOnce     sync.Once
@@ -536,23 +538,39 @@ func (s *postgresStore) GetGroupStrictRouting(ctx context.Context, groupID int64
 	}
 	staleEnabled := hasCached && cached.enabled
 
-	if err := s.ensureSchema(ctx); err != nil {
-		return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	opCtx, cancel := context.WithTimeout(ctx, dbOpTimeout)
-	defer cancel()
+	key := strconv.FormatInt(groupID, 10)
+	v, err, _ := s.policySF.Do(key, func() (any, error) {
+		nowInner := s.now().UTC()
+		s.policyMu.RLock()
+		c2, ok2 := s.groupPolicies[groupID]
+		s.policyMu.RUnlock()
+		if ok2 && nowInner.Before(c2.expiresAt) {
+			return c2.enabled, nil
+		}
+		loadCtx := context.Background()
+		if ctx != nil {
+			loadCtx = context.WithoutCancel(ctx)
+		}
+		if err := s.ensureSchema(loadCtx); err != nil {
+			return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		opCtx, cancel := context.WithTimeout(loadCtx, dbOpTimeout)
+		defer cancel()
 
-	var enabled bool
-	err := s.db.QueryRowContext(opCtx, getGroupPolicySQL, groupID).Scan(&enabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.setCachedGroupPolicy(groupID, false, now)
-		return false, nil
-	}
-	if err != nil {
-		return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	s.setCachedGroupPolicy(groupID, enabled, now)
-	return enabled, nil
+		var enabled bool
+		qErr := s.db.QueryRowContext(opCtx, getGroupPolicySQL, groupID).Scan(&enabled)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			s.setCachedGroupPolicy(groupID, false, nowInner)
+			return false, nil
+		}
+		if qErr != nil {
+			return staleEnabled, fmt.Errorf("%w: %v", ErrStoreUnavailable, qErr)
+		}
+		s.setCachedGroupPolicy(groupID, enabled, nowInner)
+		return enabled, nil
+	})
+	enabled, _ := v.(bool)
+	return enabled, err
 }
 
 func (s *postgresStore) ListGroupStrictRouting(ctx context.Context, groupIDs []int64) (map[int64]bool, error) {
@@ -614,6 +632,7 @@ func (s *postgresStore) SetGroupStrictRouting(ctx context.Context, groupID int64
 	if _, err := s.db.ExecContext(opCtx, upsertGroupPolicySQL, groupID, enabled, now); err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
+	s.policySF.Forget(strconv.FormatInt(groupID, 10))
 	s.setCachedGroupPolicy(groupID, enabled, now)
 	return nil
 }
@@ -631,6 +650,7 @@ func (s *postgresStore) DeleteGroupPolicy(ctx context.Context, groupID int64) er
 	if _, err := s.db.ExecContext(opCtx, deleteGroupPolicySQL, groupID); err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
+	s.policySF.Forget(strconv.FormatInt(groupID, 10))
 	s.deleteCachedGroupPolicy(groupID)
 	return nil
 }

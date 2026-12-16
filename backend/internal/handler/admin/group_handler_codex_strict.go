@@ -26,6 +26,20 @@ func (h *GroupHandler) rejectCreateGroupCodexStrictIfUnavailable(c *gin.Context,
 	return false
 }
 
+func (h *GroupHandler) rejectUpdateGroupCodexStrictIfUnavailable(c *gin.Context, req *UpdateGroupRequest) bool {
+	if h.isSimpleMode() || req == nil || req.CodexStrictSessionRoutingEnabled == nil || !*req.CodexStrictSessionRoutingEnabled {
+		return false
+	}
+	if req.Platform != "" && req.Platform != service.PlatformOpenAI {
+		return false
+	}
+	if codexsessionroute.Current() == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Codex session route store is unavailable")
+		return true
+	}
+	return false
+}
+
 func (h *GroupHandler) applyCreateGroupCodexStrictPolicy(c *gin.Context, out *dto.AdminGroup, enabled bool) bool {
 	if out == nil || out.Platform != service.PlatformOpenAI || !enabled {
 		return true

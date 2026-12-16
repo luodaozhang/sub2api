@@ -42,6 +42,11 @@ func setOpenAICodexStrictSessionRoutingSettingCache(enabled bool) {
 	})
 }
 
+func resetOpenAICodexStrictSessionRoutingSettingCacheForTest() {
+	openAICodexStrictRoutingSettingSF.Forget(SettingKeyOpenAICodexStrictSessionRoutingEnabled)
+	openAICodexStrictRoutingSettingCache.Store((*cachedOpenAICodexStrictRoutingSetting)(nil))
+}
+
 func (s *OpenAIGatewayService) openAICodexStrictSettingRepo() SettingRepository {
 	if s == nil {
 		return nil
@@ -62,12 +67,18 @@ func (s *OpenAIGatewayService) IsOpenAICodexStrictSessionRoutingEnabled(ctx cont
 		return false
 	}
 	nowNano := time.Now().UnixNano()
-	if cached, ok := openAICodexStrictRoutingSettingCache.Load().(*cachedOpenAICodexStrictRoutingSetting); ok && cached != nil && nowNano < cached.expiresAt {
-		return cached.enabled
+	staleEnabled := false
+	hasStale := false
+	if cached, ok := openAICodexStrictRoutingSettingCache.Load().(*cachedOpenAICodexStrictRoutingSetting); ok && cached != nil {
+		if nowNano < cached.expiresAt {
+			return cached.enabled
+		}
+		staleEnabled = cached.enabled
+		hasStale = true
 	}
 	repo := s.openAICodexStrictSettingRepo()
 	if repo == nil {
-		return false
+		return staleEnabled
 	}
 	v, _, _ := openAICodexStrictRoutingSettingSF.Do(SettingKeyOpenAICodexStrictSessionRoutingEnabled, func() (any, error) {
 		if cached, ok := openAICodexStrictRoutingSettingCache.Load().(*cachedOpenAICodexStrictRoutingSetting); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
@@ -80,10 +91,13 @@ func (s *OpenAIGatewayService) IsOpenAICodexStrictSessionRoutingEnabled(ctx cont
 		queryCtx, cancel := context.WithTimeout(loadCtx, openAIAdvancedSchedulerSettingDBTimeout)
 		defer cancel()
 		raw, err := repo.GetValue(queryCtx, SettingKeyOpenAICodexStrictSessionRoutingEnabled)
-		enabled := false
-		if err == nil {
-			enabled = strings.EqualFold(strings.TrimSpace(raw), "true")
+		if err != nil && !errors.Is(err, ErrSettingNotFound) {
+			if hasStale {
+				return staleEnabled, nil
+			}
+			return false, nil
 		}
+		enabled := err == nil && strings.EqualFold(strings.TrimSpace(raw), "true")
 		openAICodexStrictRoutingSettingCache.Store(&cachedOpenAICodexStrictRoutingSetting{
 			enabled:   enabled,
 			expiresAt: time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
@@ -340,7 +354,11 @@ func (s *OpenAIGatewayService) GroupHasOpenAIOAuthAccount(ctx context.Context, g
 		}
 	}
 
-	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAICodexGroupOAuthDBTimeout)
+	loadCtx := context.Background()
+	if ctx != nil {
+		loadCtx = context.WithoutCancel(ctx)
+	}
+	dbCtx, cancel := context.WithTimeout(loadCtx, openAICodexGroupOAuthDBTimeout)
 	defer cancel()
 
 	var (
@@ -390,6 +408,7 @@ func (s *OpenAIGatewayService) selectStrictPinnedOpenAIAccount(
 	ctx context.Context,
 	groupID *int64,
 	platform string,
+	previousResponseID string,
 	sessionHash string,
 	pinnedAccountID int64,
 	requestedModel string,
@@ -439,12 +458,26 @@ func (s *OpenAIGatewayService) selectStrictPinnedOpenAIAccount(
 	if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
 		return nil, decision, fmt.Errorf("%w: pinned account %d shadow parent unhealthy", ErrCodexPinnedAccountUnavailable, pinnedAccountID)
 	}
+	if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !account.IsPrivacySet() {
+		return nil, decision, fmt.Errorf("%w: pinned account %d privacy not set", ErrCodexPinnedAccountUnavailable, pinnedAccountID)
+	}
 
 	rechecked := s.recheckSelectedOpenAIAccountFromDB(ctx, account, groupID, platform, requestedModel, requireCompact, requiredCapability)
 	if rechecked == nil || !s.openAIAccountMatchesSchedulingGroup(rechecked, groupID) || !accountSupportsOpenAICapabilities(rechecked, requiredCapability, requiredImageCapability) || !s.isOpenAIAccountTransportCompatible(rechecked, requiredTransport) {
 		return nil, decision, fmt.Errorf("%w: pinned account %d failed db recheck", ErrCodexPinnedAccountUnavailable, pinnedAccountID)
 	}
+	if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !rechecked.IsPrivacySet() {
+		return nil, decision, fmt.Errorf("%w: pinned account %d privacy not set after recheck", ErrCodexPinnedAccountUnavailable, pinnedAccountID)
+	}
 	account = rechecked
+
+	stickyPreviousHit := false
+	if trimmedPrev := strings.TrimSpace(previousResponseID); trimmedPrev != "" {
+		prevOwnerID := s.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, groupID, trimmedPrev, requestedModel, excludedIDs, requiredCapability, requireCompact)
+		if prevOwnerID == 0 || prevOwnerID == account.ID {
+			stickyPreviousHit = true
+		}
+	}
 
 	result, acquireErr := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
 	if acquireErr != nil {
@@ -454,6 +487,7 @@ func (s *OpenAIGatewayService) selectStrictPinnedOpenAIAccount(
 		if strings.TrimSpace(sessionHash) != "" {
 			_ = s.BindStrictCodexStickySession(ctx, groupID, sessionHash, account.ID, codexsessionroute.RouteTTL())
 		}
+		decision.StickyPreviousHit = stickyPreviousHit
 		decision.StickySessionHit = true
 		decision.SelectedAccountID = account.ID
 		decision.SelectedAccountType = account.Type
@@ -466,6 +500,7 @@ func (s *OpenAIGatewayService) selectStrictPinnedOpenAIAccount(
 
 	if s.concurrencyService != nil {
 		cfg := s.schedulingConfig()
+		decision.StickyPreviousHit = stickyPreviousHit
 		decision.StickySessionHit = true
 		decision.SelectedAccountID = account.ID
 		decision.SelectedAccountType = account.Type

@@ -2413,6 +2413,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			ctx,
 			groupID,
 			platform,
+			previousResponseID,
 			sessionHash,
 			pinnedAccountID,
 			requestedModel,

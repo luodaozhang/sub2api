@@ -138,7 +138,9 @@ func (r codexGroupOAuthTestRepo) ListByGroup(_ context.Context, groupID int64) (
 
 func TestOpenAIGatewayService_CodexStrictSessionSettingIndependentOfAdvancedScheduler(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	resetOpenAICodexStrictSessionRoutingSettingCacheForTest()
 	defer resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	defer resetOpenAICodexStrictSessionRoutingSettingCacheForTest()
 
 	repo := &openAIAdvancedSchedulerSettingRepoStub{
 		values: map[string]string{
@@ -153,6 +155,7 @@ func TestOpenAIGatewayService_CodexStrictSessionSettingIndependentOfAdvancedSche
 	require.True(t, svc.IsOpenAICodexStrictSessionRoutingEnabled(context.Background()))
 
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	resetOpenAICodexStrictSessionRoutingSettingCacheForTest()
 	repo.values[SettingKeyOpenAICodexStrictSessionRoutingEnabled] = "false"
 	require.False(t, svc.IsOpenAICodexStrictSessionRoutingEnabled(context.Background()))
 }
@@ -266,6 +269,20 @@ func TestSelectAccountWithSchedulerForCapability_CodexStrictPinnedNeverSwitchesA
 			require.Equal(t, accPinned.ID, sel.Account.ID)
 			require.Equal(t, openAICodexStrictPinnedLayerName, decision.Layer)
 			require.True(t, decision.StickySessionHit)
+			require.False(t, decision.StickyPreviousHit)
+
+			// 1b. WSv2 reconnect carrying previous_response_id on a strict-pinned
+			// session MUST report StickyPreviousHit=true so ResponsesWebSocket does
+			// not falsely fail with previous_response_not_found.
+			selPrev, decisionPrev, err := svc.SelectAccountWithSchedulerForCapability(
+				pinnedCtx, &groupID, "resp_prev_123", "sess-hash-1", "gpt-5.3-codex", nil,
+				OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, false, true, PlatformOpenAI,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, selPrev)
+			require.Equal(t, accPinned.ID, selPrev.Account.ID)
+			require.True(t, decisionPrev.StickySessionHit)
+			require.True(t, decisionPrev.StickyPreviousHit)
 
 			// 2. When pinned account is excluded/unavailable while accOther is healthy,
 			// selection MUST fail with ErrCodexPinnedAccountUnavailable (NEVER switch to accOther).

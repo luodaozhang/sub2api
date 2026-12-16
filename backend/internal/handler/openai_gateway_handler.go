@@ -806,13 +806,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
+			if errors.Is(err, service.ErrCodexPinnedAccountUnavailable) {
+				markOpsRoutingCapacityLimited(c)
+				reject := codexPinnedAccountUnavailableReject()
+				h.handleStreamingAwareErrorWithCode(c, reject.status, reject.errType, reject.code, reject.message, streamStarted, false)
+				return
+			}
 			if len(failedAccountIDs) == 0 {
-				if errors.Is(err, service.ErrCodexPinnedAccountUnavailable) {
-					markOpsRoutingCapacityLimited(c)
-					reject := codexPinnedAccountUnavailableReject()
-					h.handleStreamingAwareErrorWithCode(c, reject.status, reject.errType, reject.code, reject.message, streamStarted, false)
-					return
-				}
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
@@ -3638,8 +3638,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				wsSelectionCtx = service.WithOpenAICodexStrictPinnedAccount(wsSelectionCtx, strictCodexWSState.pinnedAccountID)
 			}
 		}
-		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
-			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		if !strictCodexWSState.active {
+			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
+				reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
 		}
 
 		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
