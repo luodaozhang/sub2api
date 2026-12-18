@@ -376,6 +376,60 @@ func TestCodexStrictSession_PrepareAndClaimLifecycle(t *testing.T) {
 	require.True(t, stSub.active)
 	require.Equal(t, int64(14), stSub.pinnedAccountID)
 
+	// 7b. Branch chat / Side chat forked from bound parent carrying copied assistant & reasoning history
+	// inherits parent's pinned account (14) and persists its own branch route, enabling chained branches.
+	forkedHistoryBody := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"},{"type":"reasoning","encrypted_content":"enc_abc"},{"role":"assistant","content":"reply"},{"role":"user","content":"side question"}]}`)
+	cBranch, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"branch-thread-1","forked_from_thread_id":"fresh-thread-1","thread_source":"tui_side_chat"}`,
+		"x-codex-installation-id": "dev-laptop-A",
+	}, string(forkedHistoryBody))
+	stBranch, branchHash, rej := h.prepareCodexStrictSession(context.Background(), cBranch, oauthKey, service.PlatformOpenAI, "", forkedHistoryBody, zap.NewNop())
+	require.Nil(t, rej)
+	require.True(t, stBranch.active)
+	require.NotEmpty(t, branchHash)
+	require.Equal(t, int64(14), stBranch.pinnedAccountID)
+	retryPinned, claimRej = stBranch.claimBeforeForward(context.Background(), h.gatewayService, &groupOAuth, 14, zap.NewNop())
+	require.False(t, retryPinned)
+	require.Nil(t, claimRej)
+
+	// Chained branch (branch-thread-1 -> branch-thread-2) over WS envelope also inherits account 14.
+	wsChainedBranchBody := []byte(`{"type":"response.create","response":{"model":"gpt-6.3-astra","client_metadata":{"x-codex-installation-id":"dev-laptop-A","x-codex-turn-metadata":"{\"session_id\":\"branch-thread-2\",\"forked_from_thread_id\":\"branch-thread-1\"}"},"input":[{"role":"user","content":"side question"},{"role":"assistant","content":"side answer"},{"role":"user","content":"follow up"}]}}`)
+	cChainedBranch, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, nil, string(wsChainedBranchBody))
+	stChained, _, rej := h.prepareCodexStrictSession(context.Background(), cChainedBranch, oauthKey, service.PlatformOpenAI, "", wsChainedBranchBody, zap.NewNop())
+	require.Nil(t, rej)
+	require.True(t, stChained.active)
+	require.Equal(t, int64(14), stChained.pinnedAccountID)
+
+	// 7c. Branch from an UNBOUND old conversation is still rejected with 400 codex_session_route_required.
+	cUnboundBranch, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"branch-from-old-1","forked_from_thread_id":"never-bound-old-thread"}`,
+		"x-codex-installation-id": "dev-laptop-A",
+	}, string(forkedHistoryBody))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cUnboundBranch, oauthKey, service.PlatformOpenAI, "", forkedHistoryBody, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusBadRequest, rej.status)
+	require.Equal(t, codexSessionRouteRequiredCode, rej.code)
+
+	// 7d. Cross-API-key branch from a bound parent is rejected with 400 codex_session_route_conflict.
+	cCrossKeyBranch, _ := newCodexStrictResponsesGinContext(t, groupOAuth, otherKey.ID, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"branch-cross-key","forked_from_thread_id":"fresh-thread-1"}`,
+		"x-codex-installation-id": "dev-laptop-A",
+	}, string(forkedHistoryBody))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cCrossKeyBranch, otherKey, service.PlatformOpenAI, "", forkedHistoryBody, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusBadRequest, rej.status)
+	require.Equal(t, codexSessionRouteConflictCode, rej.code)
+
+	// 7e. Cross-installation branch from a bound parent is rejected with 400 codex_session_identity_mismatch.
+	cCrossInstallBranch, _ := newCodexStrictResponsesGinContext(t, groupOAuth, oauthKey.ID, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"branch-cross-install","forked_from_thread_id":"fresh-thread-1"}`,
+		"x-codex-installation-id": "dev-laptop-B",
+	}, string(forkedHistoryBody))
+	_, _, rej = h.prepareCodexStrictSession(context.Background(), cCrossInstallBranch, oauthKey, service.PlatformOpenAI, "", forkedHistoryBody, zap.NewNop())
+	require.NotNil(t, rej)
+	require.Equal(t, http.StatusBadRequest, rej.status)
+	require.Equal(t, codexSessionIdentityMismatchCode, rej.code)
+
 	// 8. Concurrent Turn-1 CAS race: loser claiming account 24 converges onto winner account 14.
 	_, _, err := store.Claim(context.Background(), groupOAuth, "race-hash", oauthKey.ID, 14, "")
 	require.NoError(t, err)
@@ -695,4 +749,66 @@ func TestOpenAIChatCompletionsAndMessages_CodexStrictRejectsNonResponsesEndpoint
 	hGlobal.ChatCompletions(cChatStoreDown)
 	require.Equal(t, http.StatusBadRequest, recChatStoreDown.Code, recChatStoreDown.Body.String())
 	require.Equal(t, codexStrictEndpointUnsupportedCode, gjson.GetBytes(recChatStoreDown.Body.Bytes(), "error.code").String())
+}
+
+func TestOpenAIResponses_CodexStrictBranchAndSideChatInheritParentAccount(t *testing.T) {
+	groupID := int64(51)
+	accounts := []service.Account{
+		{
+			ID: 14, Name: "codex-pri1", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 1,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "tok-14"},
+		},
+		{
+			ID: 24, Name: "codex-pri2", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 4, Priority: 2,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "tok-24"},
+		},
+	}
+
+	upstream := &codexStrictRecordingUpstream{
+		responseByAcc: func(_ int64) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"resp_branch_ok","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			}, nil
+		},
+	}
+
+	h, store := newCodexStrictHandlerFixture(t, config.RunModeSimple, false, accounts, upstream)
+	require.NoError(t, store.SetGroupStrictRouting(context.Background(), groupID, true))
+
+	// Pre-bind parent session to lower-priority account 24 so a non-inherited route would wrongly pick account 14.
+	parentResolved := service.ResolveOpenAICodexStrictSession(func() *gin.Context {
+		c, _ := newCodexStrictResponsesGinContext(t, groupID, 101, map[string]string{
+			"session-id":              "main-thread-51",
+			"x-codex-installation-id": "laptop-1",
+		}, `{}`)
+		return c
+	}(), nil)
+	_, claimed, err := store.Claim(context.Background(), groupID, parentResolved.SessionHash, 101, 24, parentResolved.IdentityHash)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	// 1. Branch/Side chat carrying parent assistant history + forked_from_thread_id inherits account 24 (NOT priority-1 account 14).
+	branchBody := `{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":"start"},{"type":"reasoning","encrypted_content":"enc_xyz"},{"role":"assistant","content":"done"},{"role":"user","content":"branch question"}]}`
+	cBranch1, recBranch1 := newCodexStrictResponsesGinContext(t, groupID, 101, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"side-thread-51","forked_from_thread_id":"main-thread-51","thread_source":"tui_side_chat"}`,
+		"x-codex-installation-id": "laptop-1",
+	}, branchBody)
+	h.Responses(cBranch1)
+	require.Equal(t, http.StatusOK, recBranch1.Code, recBranch1.Body.String())
+	require.Equal(t, []int64{24}, upstream.calls())
+
+	// 2. Subsequent turn on the side/branch thread WITHOUT forked_from_thread_id stays pinned on account 24 via persisted branch route.
+	cBranch2, recBranch2 := newCodexStrictResponsesGinContext(t, groupID, 101, map[string]string{
+		"x-codex-turn-metadata":   `{"session_id":"side-thread-51"}`,
+		"x-codex-installation-id": "laptop-1",
+	}, branchBody)
+	h.Responses(cBranch2)
+	require.Equal(t, http.StatusOK, recBranch2.Code, recBranch2.Body.String())
+	require.Equal(t, []int64{24, 24}, upstream.calls())
 }

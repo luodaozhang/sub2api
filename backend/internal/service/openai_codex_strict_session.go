@@ -182,8 +182,13 @@ func ResolveOpenAICodexStrictSession(c *gin.Context, body []byte) OpenAICodexStr
 
 	parentID := firstNonEmptyCodexStrictString(
 		codexStrictHeaderValue(c, codexParentThreadIDHeader),
+		strings.TrimSpace(payload.Get("client_metadata."+codexParentThreadIDHeader).String()),
 		codexTurnMetadataField(headerTurnMeta, "parent_thread_id"),
 		codexTurnMetadataField(bodyTurnMeta, "parent_thread_id"),
+		strings.TrimSpace(payload.Get("client_metadata.parent_thread_id").String()),
+		codexTurnMetadataField(headerTurnMeta, "forked_from_thread_id"),
+		codexTurnMetadataField(bodyTurnMeta, "forked_from_thread_id"),
+		strings.TrimSpace(payload.Get("client_metadata.forked_from_thread_id").String()),
 	)
 	if parentID != "" {
 		parentHash, _ := deriveOpenAISessionHashes(parentID)
