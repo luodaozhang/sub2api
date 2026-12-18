@@ -54,6 +54,32 @@ func TestResolveOpenAICodexStrictSessionPriority(t *testing.T) {
 	require.Equal(t, "pck-only", pckResolved.RawSessionID)
 	require.NotEmpty(t, pckResolved.SessionHash)
 	require.Empty(t, pckResolved.IdentityHash)
+
+	// 4. Branch chat / Side chat forked_from_thread_id in x-codex-turn-metadata header and WS client_metadata.
+	parentResolved := ResolveOpenAICodexStrictSession(newCodexStrictTestGinContext(map[string]string{
+		"session-id": "orig-thread-42",
+	}), nil)
+	cForkHdr := newCodexStrictTestGinContext(map[string]string{
+		"x-codex-turn-metadata": `{"session_id":"branch-thread-99","forked_from_thread_id":"orig-thread-42","thread_source":"tui_side_chat"}`,
+	})
+	forkHdrResolved := ResolveOpenAICodexStrictSession(cForkHdr, []byte(`{"model":"gpt-6.3-astra","input":[]}`))
+	require.Equal(t, "branch-thread-99", forkHdrResolved.RawSessionID)
+	require.Equal(t, parentResolved.SessionHash, forkHdrResolved.ParentSessionHash)
+
+	wsForkBody := []byte(`{"type":"response.create","response":{"client_metadata":{"x-codex-turn-metadata":"{\"session_id\":\"ws-branch-100\",\"forked_from_thread_id\":\"orig-thread-42\"}"}}}`)
+	wsForkResolved := ResolveOpenAICodexStrictSession(cNoHdr, wsForkBody)
+	require.Equal(t, "ws-branch-100", wsForkResolved.RawSessionID)
+	require.Equal(t, parentResolved.SessionHash, wsForkResolved.ParentSessionHash)
+
+	// 5. parent_thread_id takes precedence over forked_from_thread_id when both are present.
+	subParentResolved := ResolveOpenAICodexStrictSession(newCodexStrictTestGinContext(map[string]string{
+		"session-id": "sub-parent-7",
+	}), nil)
+	cBoth := newCodexStrictTestGinContext(map[string]string{
+		"x-codex-turn-metadata": `{"session_id":"child-8","parent_thread_id":"sub-parent-7","forked_from_thread_id":"orig-thread-42"}`,
+	})
+	bothResolved := ResolveOpenAICodexStrictSession(cBoth, nil)
+	require.Equal(t, subParentResolved.SessionHash, bothResolved.ParentSessionHash)
 }
 
 func TestIsOpenAICodexContinuationRequest(t *testing.T) {

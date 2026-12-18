@@ -189,22 +189,11 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 		}
 	}
 
-	// No active route exists for this session: reject any continuation/old
-	// conversation before touching any upstream account. Use HTTP 400 (not 409)
-	// so Codex CLI/Desktop treats it as a non-retryable InvalidRequest instead
-	// of triggering 5x Reconnecting backoff loops.
-	if service.IsOpenAICodexContinuationRequest(c, previousResponseID, body) {
-		return state, session.SessionHash, &codexStrictSessionReject{
-			status:   http.StatusBadRequest,
-			errType:  "invalid_request_error",
-			code:     codexSessionRouteRequiredCode,
-			message:  codexSessionRouteRequiredMsg,
-			wsStatus: coderws.StatusPolicyViolation,
-		}
-	}
-
-	// Subagent child thread with an explicit parent thread ID: inherit the
-	// parent's pinned upstream account when the parent route belongs to this key.
+	// Subagent child thread or forked Branch/Side chat with an explicit parent
+	// or forked_from thread ID: resolve and validate parent lineage BEFORE
+	// checking continuation history so a legitimate branch/sidechat carrying
+	// copied parent turns inherits the exact same pinned upstream account.
+	inheritedFromParent := false
 	if session.ParentSessionHash != "" {
 		parentRoute, err := codexsessionroute.Get(ctx, groupID, session.ParentSessionHash)
 		if err != nil {
@@ -223,8 +212,26 @@ func (h *OpenAIGatewayHandler) prepareCodexStrictSession(
 				wsStatus: coderws.StatusTryAgainLater,
 			}
 		}
-		if parentRoute != nil && validateCodexStrictRouteOwner(parentRoute, apiKey.ID, session.IdentityHash) == nil {
+		if parentRoute != nil {
+			if reject := validateCodexStrictRouteOwner(parentRoute, apiKey.ID, session.IdentityHash); reject != nil {
+				return state, session.SessionHash, reject
+			}
 			state.pinnedAccountID = parentRoute.AccountID
+			inheritedFromParent = true
+		}
+	}
+
+	// No active route exists for this session (nor an authorized parent route):
+	// reject any continuation/old conversation before touching any upstream
+	// account. Use HTTP 400 (not 409) so Codex CLI/Desktop treats it as a
+	// non-retryable InvalidRequest instead of triggering 5x Reconnecting loops.
+	if !inheritedFromParent && service.IsOpenAICodexContinuationRequest(c, previousResponseID, body) {
+		return state, session.SessionHash, &codexStrictSessionReject{
+			status:   http.StatusBadRequest,
+			errType:  "invalid_request_error",
+			code:     codexSessionRouteRequiredCode,
+			message:  codexSessionRouteRequiredMsg,
+			wsStatus: coderws.StatusPolicyViolation,
 		}
 	}
 
