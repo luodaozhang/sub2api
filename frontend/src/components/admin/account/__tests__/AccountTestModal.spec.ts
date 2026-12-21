@@ -221,7 +221,7 @@ describe('AccountTestModal', () => {
     })
   })
 
-  it('OpenAI OAuth 降智检测自动选择 gpt-6.3-astra 并渲染降智异常结果卡片', async () => {
+  it('OpenAI OAuth 降智检测自动选择 gpt-6.3-astra 并渲染降智标记结果卡片', async () => {
     getAvailableModels.mockResolvedValue([
       { id: 'gpt-5.4', display_name: 'GPT-5.4' }
     ])
@@ -229,8 +229,8 @@ describe('AccountTestModal', () => {
       createStreamResponse([
         'data: {"type":"test_start","model":"gpt-6.3-astra"}\n',
         'data: {"type":"content","text":"ok"}\n',
-        'data: {"type":"status","status":"degraded","code":"codex_degrade_detected","text":"Codex degradation check: DEGRADED","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro","error_recorded":true,"alert_triggered":true}}\n',
-        'data: {"type":"test_complete","success":false,"status":"degraded","code":"codex_degrade_detected","error":"OpenAI Codex account degraded","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro","error_recorded":true,"alert_triggered":true}}\n'
+        'data: {"type":"status","status":"degraded","code":"codex_degrade_detected","text":"Codex degradation check: DEGRADED","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro"}}\n',
+        'data: {"type":"test_complete","success":false,"status":"degraded","code":"codex_degrade_detected","error":"OpenAI Codex account degraded","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro"}}\n'
       ])
     ) as any
 
@@ -259,8 +259,8 @@ describe('AccountTestModal', () => {
       mode: 'degrade'
     })
     expect(wrapper.text()).toContain('admin.accounts.openai.degradeBannerDegradedTitle')
-    expect(wrapper.text()).toContain('admin.accounts.openai.degradeErrorLogged')
-    expect(wrapper.text()).toContain('admin.accounts.openai.degradeAlertTriggered')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.degradeErrorLogged')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.degradeAlertTriggered')
     expect(wrapper.emitted('tested')).toHaveLength(1)
   })
 
