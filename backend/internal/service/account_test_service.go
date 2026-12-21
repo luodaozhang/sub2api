@@ -152,6 +152,7 @@ type AccountTestService struct {
 	modelMetadataRegistryAt   time.Time
 	pluginManager             *PluginManager
 	openaiGatewayService      *OpenAIGatewayService
+	codexDegradeObserver      *CodexDegradeObserver
 	agentIdentityTaskMu       sync.Mutex
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
@@ -174,6 +175,28 @@ func (s *AccountTestService) SetPluginManager(pluginManager *PluginManager) {
 func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayService) {
 	if s != nil {
 		s.openaiGatewayService = gateway
+	}
+}
+
+func (s *AccountTestService) SetCodexDegradeObserver(observer *CodexDegradeObserver) {
+	if s != nil {
+		s.codexDegradeObserver = observer
+	}
+}
+
+func (s *AccountTestService) recordCodexDegradeObservation(ctx context.Context, account *Account, obs *CodexDegradeObservation) {
+	if s == nil || account == nil || obs == nil {
+		return
+	}
+	if s.codexDegradeObserver != nil {
+		s.codexDegradeObserver.Observe(ctx, account, obs)
+		return
+	}
+	if s.accountRepo != nil {
+		if updates := buildOpenAICodexDegradeExtraUpdates(obs); len(updates) > 0 {
+			_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
+			mergeAccountExtra(account, updates)
+		}
 	}
 }
 
@@ -857,23 +880,34 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
 
-	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
+	// Default to openai.DefaultTestModel for standard OpenAI testing, and to
+	// gpt-6.3-astra for explicit Codex degradation probing.
+	requestedModelID := strings.TrimSpace(modelID)
+	testModelID := requestedModelID
 	if testModelID == "" {
-		testModelID = openai.DefaultTestModel
+		if mode == AccountTestModeCodexDegrade {
+			testModelID = defaultOpenAICodexDegradeTestModel
+		} else {
+			testModelID = openai.DefaultTestModel
+		}
+		requestedModelID = testModelID
 	}
 
 	// Align test routing with gateway behavior: OpenAI accounts apply normal
-	// account model mapping. Native remote compaction v2 rides the ordinary
-	// /responses wire and does NOT apply the legacy compact-only mapping
-	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
+	// account model mapping except in explicit degrade mode, where a wildcard
+	// mapping must not silently downgrade the flagship probe model.
+	if mode != AccountTestModeCodexDegrade {
+		testModelID = account.GetMappedModel(testModelID)
+	}
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
+	if mode == AccountTestModeCodexDegrade && account.IsShadow() {
+		return s.sendErrorAndEnd(c, "Codex degradation probe is not supported for shadow accounts")
+	}
 
 	// Route to image generation test if an image model is selected
-	if isOpenAIImageModel(testModelID) {
+	if mode != AccountTestModeCodexDegrade && isOpenAIImageModel(testModelID) {
 		imagePrompt := strings.TrimSpace(prompt)
 		if imagePrompt == "" {
 			imagePrompt = defaultOpenAIImageTestPrompt
@@ -891,6 +925,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, err.Error())
 		}
 		credentialAccount = resolved
+	}
+
+	isCodexOAuth := account.Platform == PlatformOpenAI && credentialAccount.Type == AccountTypeOAuth
+	if mode == AccountTestModeCodexDegrade && !isCodexOAuth {
+		return s.sendErrorAndEnd(c, "Codex degradation probe is only supported for OpenAI OAuth accounts")
 	}
 
 	// Determine authentication method and API URL
@@ -946,7 +985,48 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if isOAuth {
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	if mode == AccountTestModeCodexDegrade && !isCodexDegradeFlagshipModel(upstreamTestModelID) {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Codex degradation probe requires a flagship model (e.g. %s), got %s", defaultOpenAICodexDegradeTestModel, upstreamTestModelID))
+	}
+	useDegradeProbePayload := isCodexOAuth && !account.IsShadow() && (mode == AccountTestModeCodexDegrade || isCodexDegradeFlagshipModel(upstreamTestModelID))
+	var payload map[string]any
+	if useDegradeProbePayload {
+		payload = createOpenAICodexDegradeTestPayload(upstreamTestModelID)
+	} else {
+		payload = createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	}
+
+	// Precompute OAuth probe headers + fingerprint convergence before marshaling
+	// payload so flat headers and body client_metadata stay 100% aligned with
+	// real Codex outbound traffic.
+	var oauthProbeHeaders http.Header
+	if isOAuth {
+		oauthProbeHeaders = make(http.Header)
+		applyOpenAICodexProbeHeaders(oauthProbeHeaders)
+		stripOpenAILegacyResponsesBeta(oauthProbeHeaders)
+		oauthProbeHeaders.Set("accept", "text/event-stream")
+		if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {
+			oauthProbeHeaders.Set("User-Agent", customUA)
+		}
+		setOpenAIChatGPTAccountHeaders(oauthProbeHeaders, credentialAccount)
+		enforceCodexIdentityHeadersWithUA(oauthProbeHeaders, credentialAccount.GetOpenAIUserAgent())
+		var probeSessionID string
+		if useDegradeProbePayload {
+			probeSessionID = codexDegradeProbeSessionID(account.ID)
+		} else {
+			probeSessionID = compactProbeSessionID(account.ID)
+		}
+		oauthProbeHeaders.Set("Session_ID", probeSessionID)
+		oauthProbeHeaders.Set("Conversation_ID", probeSessionID)
+		if fpIDs := resolveCodexFingerprintIDsFromRequest(credentialAccount, oauthProbeHeaders); fpIDs != nil {
+			applyCodexFingerprintHeaders(oauthProbeHeaders, fpIDs)
+			if fpIDs.sessionID != "" {
+				oauthProbeHeaders.Set("Conversation_ID", fpIDs.sessionID)
+			}
+			applyCodexFingerprintClientMetadata(payload, fpIDs)
+		}
+	}
+
 	payloadBytes, _ := json.Marshal(payload)
 
 	// Send test_start event once. A task-invalid Agent Identity response may
@@ -965,6 +1045,13 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	req.Header.Set("Content-Type", "application/json")
 	if !isOAuth {
 		applyOpenAICodexProbeHeaders(req.Header)
+	} else {
+		req.Host = "chatgpt.com"
+		for key, values := range oauthProbeHeaders {
+			for _, value := range values {
+				req.Header.Add(key, value)
+			}
+		}
 	}
 	if credentialAccount.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
@@ -978,24 +1065,6 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		}
 	} else {
 		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-
-	// Set OAuth-specific headers for ChatGPT internal API
-	if isOAuth {
-		req.Host = "chatgpt.com"
-		req.Header.Set("accept", "text/event-stream")
-		req.Header.Set("OpenAI-Beta", "responses=experimental")
-		canonical := resolveCodexOutboundIdentity("")
-		req.Header.Set("Originator", canonical.originator)
-		if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {
-			req.Header.Set("User-Agent", customUA)
-		} else {
-			req.Header.Set("User-Agent", canonical.userAgent)
-		}
-		setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
-		// 与真实转发一致：账号级自定义 UA 同样作为管理员显式配置传入，否则测试用的身份
-		// 与该账号真实出站的身份不是同一个（issue #3901 的配对不变式由收口保证）。
-		enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 	}
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
@@ -1042,8 +1111,57 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
-	// Process SSE stream
-	return s.processOpenAIStream(c, resp.Body)
+	// Process SSE stream to completion first so upstream connections always
+	// finish cleanly (no mid-stream TCP aborts).
+	if err := s.processOpenAIStreamCore(c, resp.Body, false); err != nil {
+		return err
+	}
+
+	if isCodexOAuth && !account.IsShadow() {
+		source := CodexDegradeSourceActiveTest
+		if c.GetBool(accountTestBackgroundKey) {
+			source = CodexDegradeSourceScheduledTest
+		}
+		if obs, evaluated := EvaluateOpenAICodexDegradeHeaders(resp.Header, requestedModelID, upstreamTestModelID, source, time.Now()); evaluated {
+			s.recordCodexDegradeObservation(ctx, account, obs)
+			eventCode := codexDegradeEventCodeOK
+			if obs.Verdict == CodexDegradeVerdictDegraded {
+				eventCode = codexDegradeEventCodeDetected
+			}
+			s.sendEvent(c, TestEvent{
+				Type:   "status",
+				Status: obs.Verdict,
+				Code:   eventCode,
+				Text:   formatCodexDegradeStatusText(obs),
+				Data:   obs,
+			})
+			if obs.Verdict == CodexDegradeVerdictDegraded {
+				logAccountTestError(c, obs.ErrorMessage)
+				s.sendEvent(c, TestEvent{
+					Type:    "test_complete",
+					Success: false,
+					Status:  obs.Verdict,
+					Code:    eventCode,
+					Error:   obs.ErrorMessage,
+					Data:    obs,
+				})
+				return fmt.Errorf("%s", obs.ErrorMessage)
+			}
+			s.sendEvent(c, TestEvent{
+				Type:    "test_complete",
+				Success: true,
+				Status:  obs.Verdict,
+				Code:    eventCode,
+				Data:    obs,
+			})
+			return nil
+		} else if mode == AccountTestModeCodexDegrade {
+			return s.sendErrorAndEnd(c, "Upstream 200 response lacked x-codex-* headers (cannot determine degradation)")
+		}
+	}
+
+	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+	return nil
 }
 
 // testGrokAccountConnection routes Grok admin connectivity tests by explicit mode first,
@@ -3016,6 +3134,10 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
+	return s.processOpenAIStreamCore(c, body, true)
+}
+
+func (s *AccountTestService) processOpenAIStreamCore(c *gin.Context, body io.Reader, emitComplete bool) error {
 	reader := bufio.NewReader(body)
 	seenCompleted := false
 
@@ -3024,7 +3146,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		if err != nil {
 			if err == io.EOF {
 				if seenCompleted {
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+					if emitComplete {
+						s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+					}
 					return nil
 				}
 				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
@@ -3040,7 +3164,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
 			if seenCompleted {
-				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+				if emitComplete {
+					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+				}
 				return nil
 			}
 			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
@@ -3060,7 +3186,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
 		case "response.completed", "response.done":
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+			if emitComplete {
+				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+			}
 			return nil
 		case "response.failed":
 			errorMsg := "OpenAI response failed"
@@ -3414,6 +3542,10 @@ func parseTestSSEOutput(body string) (responseText, errMsg string) {
 			}
 		case "error":
 			errMsg = event.Error
+		case "test_complete":
+			if !event.Success && event.Error != "" {
+				errMsg = event.Error
+			}
 		}
 	}
 	responseText = strings.Join(texts, "")

@@ -912,6 +912,18 @@ export default {
         testMode: '测试模式',
         testModeDefault: '常规请求',
         testModeCompact: 'Compact 探测',
+        testModeDegrade: '降智检测',
+        testModeDegradeHint:
+          '复用 Sub2API 原生 OAuth 链路请求上游，检查响应头 x-codex-safety-buffering-enabled；检测到降智时自动记入异常日志并触发告警。',
+        degradeTestMode: '模式：降智检测',
+        degradeFull: '满血',
+        degradeDegraded: '已降智',
+        degradeLastChecked: '降智检测',
+        degradeBannerOkTitle: '满血正常',
+        degradeBannerDegradedTitle: '检测到降智（已记入异常）',
+        degradeErrorLogged: '已写入异常日志',
+        degradeAlertTriggered: '已触发告警',
+        degradeAlertResolved: '告警已自动恢复',
         modelRestrictionDisabledByPassthrough: '自动透传默认忽略模型限制；开启“透传时按账号模型筛选”后，模型限制仅用于筛选候选账号。',
       },
       grok: {

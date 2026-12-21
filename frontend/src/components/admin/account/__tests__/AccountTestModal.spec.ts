@@ -220,4 +220,91 @@ describe('AccountTestModal', () => {
       mode: 'compact'
     })
   })
+
+  it('OpenAI OAuth 降智检测自动选择 gpt-6.3-astra 并渲染降智异常结果卡片', async () => {
+    getAvailableModels.mockResolvedValue([
+      { id: 'gpt-5.4', display_name: 'GPT-5.4' }
+    ])
+    global.fetch = vi.fn().mockResolvedValue(
+      createStreamResponse([
+        'data: {"type":"test_start","model":"gpt-6.3-astra"}\n',
+        'data: {"type":"content","text":"ok"}\n',
+        'data: {"type":"status","status":"degraded","code":"codex_degrade_detected","text":"Codex degradation check: DEGRADED","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro","error_recorded":true,"alert_triggered":true}}\n',
+        'data: {"type":"test_complete","success":false,"status":"degraded","code":"codex_degrade_detected","error":"OpenAI Codex account degraded","data":{"verdict":"degraded","safety_buffering_enabled":false,"model":"gpt-6.3-astra","plan_type":"pro","error_recorded":true,"alert_triggered":true}}\n'
+      ])
+    ) as any
+
+    const wrapper = mountModal({
+      id: 24,
+      name: 'codex-wgl01',
+      platform: 'openai',
+      type: 'oauth',
+      status: 'active'
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    ;(wrapper.vm as any).testMode = 'degrade'
+    await flushPromises()
+    expect((wrapper.vm as any).selectedModelId).toBe('gpt-6.3-astra')
+
+    await (wrapper.vm as any).startTest()
+    await flushPromises()
+
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    const [, request] = (global.fetch as any).mock.calls[0]
+    expect(JSON.parse(request.body)).toMatchObject({
+      model_id: 'gpt-6.3-astra',
+      prompt: '',
+      mode: 'degrade'
+    })
+    expect(wrapper.text()).toContain('admin.accounts.openai.degradeBannerDegradedTitle')
+    expect(wrapper.text()).toContain('admin.accounts.openai.degradeErrorLogged')
+    expect(wrapper.text()).toContain('admin.accounts.openai.degradeAlertTriggered')
+    expect(wrapper.emitted('tested')).toHaveLength(1)
+  })
+
+  it('OpenAI API Key 账号不提供降智检测模式', async () => {
+    getAvailableModels.mockResolvedValue([
+      { id: 'gpt-5.4', display_name: 'GPT-5.4' }
+    ])
+    const wrapper = mountModal({
+      id: 99,
+      name: 'openai-key',
+      platform: 'openai',
+      type: 'apikey',
+      status: 'active'
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const modes = ((wrapper.vm as any).openAITestModeOptions || []).map((o: { value: string }) => o.value)
+    expect(modes).toEqual(['default', 'compact'])
+  })
+
+  it('OpenAI OAuth 降智模式仅暴露旗舰模型并在切回常规模式时恢复可用模型', async () => {
+    getAvailableModels.mockResolvedValue([
+      { id: 'gpt-5.4', display_name: 'GPT-5.4' },
+      { id: 'gpt-image-2', display_name: 'GPT Image 2' }
+    ])
+    const wrapper = mountModal({
+      id: 24,
+      name: 'codex-wgl01',
+      platform: 'openai',
+      type: 'oauth',
+      status: 'active'
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    ;(wrapper.vm as any).testMode = 'degrade'
+    await flushPromises()
+    const degradeModelIds = ((wrapper.vm as any).modelOptionsForMode || []).map((m: { id: string }) => m.id)
+    expect(degradeModelIds).toEqual(['gpt-6.3-astra'])
+    expect((wrapper.vm as any).selectedModelId).toBe('gpt-6.3-astra')
+
+    ;(wrapper.vm as any).testMode = 'default'
+    await flushPromises()
+    expect((wrapper.vm as any).selectedModelId).toBe('gpt-5.4')
+  })
 })

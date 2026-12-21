@@ -260,6 +260,20 @@ func ProvideAccountUsageService(
 	return service
 }
 
+func ProvideCodexDegradeObserver(
+	accountRepo AccountRepository,
+	opsService *OpsService,
+	emailService *EmailService,
+	settingRepo SettingRepository,
+	openAIGatewayService *OpenAIGatewayService,
+) *CodexDegradeObserver {
+	observer := NewCodexDegradeObserver(accountRepo, opsService, emailService, settingRepo)
+	if openAIGatewayService != nil {
+		openAIGatewayService.SetCodexDegradeObserver(observer)
+	}
+	return observer
+}
+
 func ProvideAccountTestService(
 	accountRepo AccountRepository,
 	geminiTokenProvider *GeminiTokenProvider,
@@ -272,6 +286,7 @@ func ProvideAccountTestService(
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
 	pluginManager *PluginManager,
+	codexDegradeObserver *CodexDegradeObserver,
 ) *AccountTestService {
 	service := NewAccountTestService(
 		accountRepo,
@@ -287,6 +302,7 @@ func ProvideAccountTestService(
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
 	service.SetPluginManager(pluginManager)
+	service.SetCodexDegradeObserver(codexDegradeObserver)
 	return service
 }
 
@@ -923,6 +939,7 @@ var ProviderSet = wire.NewSet(
 	NewAntigravityGatewayService,
 	ProvideRateLimitService,
 	ProvideAccountUsageService,
+	ProvideCodexDegradeObserver,
 	ProvideAccountTestService,
 	ProvideUpstreamBillingProbeService,
 	ProvideOllamaCloudUsageService,

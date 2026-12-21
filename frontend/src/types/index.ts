@@ -1604,6 +1604,18 @@ export interface CodexUsageSnapshot {
   codex_7d_window_minutes?: number // 7d window in minutes (should be ~10080)
 
   codex_usage_updated_at?: string // Last update timestamp
+
+  // Codex degradation observation snapshot
+  codex_degrade_verdict?: 'ok' | 'degraded'
+  codex_degrade_checked_at?: string
+  codex_degrade_model?: string
+  codex_degrade_source?: 'active_test' | 'scheduled_test' | 'passive_http'
+  codex_degrade_plan_type?: string
+  codex_degrade_last_error?: string
+  codex_degrade_alert_event_id?: number
+  codex_degrade_alerted_verdict?: 'ok' | 'degraded'
+  codex_safety_buffering_enabled?: boolean
+  codex_safety_buffering_faster_model?: string
 }
 
 export type OpenAICompactMode = 'auto' | 'force_on' | 'force_off'
