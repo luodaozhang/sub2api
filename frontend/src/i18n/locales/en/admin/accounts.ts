@@ -794,16 +794,13 @@ export default {
         testModeCompact: 'Compact probe',
         testModeDegrade: 'Degradation probe',
         testModeDegradeHint:
-          'Uses Sub2API native OAuth upstream to inspect x-codex-safety-buffering-enabled. Degradation is recorded in Ops error logs and triggers an alert.',
+          'Uses Sub2API native OAuth upstream to inspect x-codex-safety-buffering-enabled and updates the account degradation badge.',
         degradeTestMode: 'Mode: Degradation probe',
         degradeFull: 'Full',
         degradeDegraded: 'Degraded',
         degradeLastChecked: 'Last degrade check',
         degradeBannerOkTitle: 'Full strength (OK)',
-        degradeBannerDegradedTitle: 'Degradation detected (recorded as error)',
-        degradeErrorLogged: 'Error logged',
-        degradeAlertTriggered: 'Alert triggered',
-        degradeAlertResolved: 'Alert resolved',
+        degradeBannerDegradedTitle: 'Degradation detected (account badge updated)',
         modelRestrictionDisabledByPassthrough: 'Automatic passthrough ignores model restrictions by default. Enable "Filter passthrough accounts by model" to use them for account selection only.',
       },
       grok: {

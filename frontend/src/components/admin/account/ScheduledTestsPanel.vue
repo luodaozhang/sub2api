@@ -29,15 +29,31 @@
           {{ t('admin.scheduledTests.addPlan') }}
         </div>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div v-if="supportsDegradeMode">
+            <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+              {{ t('admin.scheduledTests.testMode') }}
+            </label>
+            <Select
+              v-model="newPlan.test_mode"
+              :options="testModeOptions"
+            />
+            <p
+              v-if="newPlan.test_mode === 'degrade'"
+              class="mt-0.5 text-xs text-gray-400 dark:text-gray-500"
+            >
+              {{ t('admin.scheduledTests.testModeDegradeHelp') }}
+            </p>
+          </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
               {{ t('admin.scheduledTests.model') }}
             </label>
             <Select
               v-model="newPlan.model_id"
-              :options="modelOptions"
+              :options="newPlanModelOptions"
               :placeholder="t('admin.scheduledTests.model')"
-              :searchable="modelOptions.length > 5"
+              :searchable="newPlanModelOptions.length > 5"
+              :disabled="newPlan.test_mode === 'degrade'"
             />
           </div>
           <div>
@@ -158,8 +174,14 @@
             <div class="flex flex-1 items-center gap-4">
               <!-- Model -->
               <div class="min-w-0">
-                <div class="text-sm font-medium text-gray-900 dark:text-gray-100">
-                  {{ plan.model_id }}
+                <div class="flex items-center gap-1.5 text-sm font-medium text-gray-900 dark:text-gray-100">
+                  <span>{{ plan.model_id }}</span>
+                  <span
+                    v-if="plan.test_mode === 'degrade'"
+                    class="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
+                  >
+                    {{ t('admin.scheduledTests.testModeDegrade') }}
+                  </span>
                 </div>
                 <div class="mt-0.5 font-mono text-xs text-gray-500 dark:text-gray-400">
                   {{ plan.cron_expression }}
@@ -239,15 +261,31 @@
               {{ t('admin.scheduledTests.editPlan') }}
             </div>
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div v-if="supportsDegradeMode || editForm.test_mode === 'degrade'">
+                <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+                  {{ t('admin.scheduledTests.testMode') }}
+                </label>
+                <Select
+                  v-model="editForm.test_mode"
+                  :options="testModeOptions"
+                />
+                <p
+                  v-if="editForm.test_mode === 'degrade'"
+                  class="mt-0.5 text-xs text-gray-400 dark:text-gray-500"
+                >
+                  {{ t('admin.scheduledTests.testModeDegradeHelp') }}
+                </p>
+              </div>
               <div>
                 <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
                   {{ t('admin.scheduledTests.model') }}
                 </label>
                 <Select
                   v-model="editForm.model_id"
-                  :options="modelOptions"
+                  :options="editFormModelOptions"
                   :placeholder="t('admin.scheduledTests.model')"
-                  :searchable="modelOptions.length > 5"
+                  :searchable="editFormModelOptions.length > 5"
+                  :disabled="editForm.test_mode === 'degrade'"
                 />
               </div>
               <div>
@@ -463,7 +501,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, reactive, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -475,7 +513,9 @@ import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
-import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
+import type { ScheduledTestMode, ScheduledTestPlan, ScheduledTestResult } from '@/types'
+
+const CODEX_DEGRADE_MODEL_ID = 'gpt-6.3-astra'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -484,7 +524,18 @@ const props = defineProps<{
   show: boolean
   accountId: number | null
   modelOptions: SelectOption[]
+  supportsDegradeMode?: boolean
 }>()
+
+const testModeOptions = computed<SelectOption[]>(() => [
+  { value: 'default', label: t('admin.scheduledTests.testModeDefault') },
+  { value: 'degrade', label: t('admin.scheduledTests.testModeDegrade') }
+])
+
+const degradeModelOptions = computed<SelectOption[]>(() => {
+  const existing = props.modelOptions.find((opt) => opt.value === CODEX_DEGRADE_MODEL_ID)
+  return [existing ?? { value: CODEX_DEGRADE_MODEL_ID, label: 'GPT-6.3 Astra' }]
+})
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -497,13 +548,17 @@ const loadingResults = ref(false)
 const plans = ref<ScheduledTestPlan[]>([])
 const results = ref<ScheduledTestResult[]>([])
 const expandedPlanId = ref<number | null>(null)
+let plansRequestId = 0
 let resultsRequestId = 0
 watch(expandedPlanId, () => {
   resultsRequestId++
   results.value = []
   loadingResults.value = false
 }, { flush: 'sync' })
-onBeforeUnmount(() => { resultsRequestId++ })
+onBeforeUnmount(() => {
+  plansRequestId++
+  resultsRequestId++
+})
 const expandedResultIds = reactive(new Set<number>())
 const showAddForm = ref(false)
 const showDeleteConfirm = ref(false)
@@ -512,6 +567,7 @@ const editingPlanId = ref<number | null>(null)
 const updating = ref(false)
 const editForm = reactive({
   model_id: '' as string,
+  test_mode: 'default' as ScheduledTestMode,
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
@@ -520,46 +576,93 @@ const editForm = reactive({
 
 const newPlan = reactive({
   model_id: '' as string,
+  test_mode: 'default' as ScheduledTestMode,
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
   auto_recover: false
 })
 
+const newPlanModelOptions = computed(() =>
+  newPlan.test_mode === 'degrade' ? degradeModelOptions.value : props.modelOptions
+)
+
+const editFormModelOptions = computed(() =>
+  editForm.test_mode === 'degrade' ? degradeModelOptions.value : props.modelOptions
+)
+
+watch(
+  () => newPlan.test_mode,
+  (mode) => {
+    if (mode === 'degrade') {
+      newPlan.model_id = CODEX_DEGRADE_MODEL_ID
+    }
+  }
+)
+
+watch(
+  () => editForm.test_mode,
+  (mode) => {
+    if (mode === 'degrade') {
+      editForm.model_id = CODEX_DEGRADE_MODEL_ID
+    }
+  }
+)
+
+watch(
+  () => props.supportsDegradeMode,
+  (supported) => {
+    if (!supported && newPlan.test_mode === 'degrade') {
+      newPlan.test_mode = 'default'
+      newPlan.model_id = ''
+    }
+  }
+)
+
 const resetNewPlan = () => {
   newPlan.model_id = ''
+  newPlan.test_mode = 'default'
   newPlan.cron_expression = ''
   newPlan.max_results = '100'
   newPlan.enabled = true
   newPlan.auto_recover = false
 }
 
-// Load plans when dialog opens
+// Load plans when dialog opens or switches account
 watch(
-  () => props.show,
-  async (visible) => {
-    if (visible && props.accountId) {
+  () => [props.show, props.accountId] as const,
+  async ([visible, accountId]) => {
+    plansRequestId++
+    resetNewPlan()
+    editingPlanId.value = null
+    showAddForm.value = false
+    showDeleteConfirm.value = false
+    expandedPlanId.value = null
+    expandedResultIds.clear()
+    results.value = []
+    if (visible && accountId) {
       await loadPlans()
     } else {
       plans.value = []
-      results.value = []
-      expandedPlanId.value = null
-      expandedResultIds.clear()
-      showAddForm.value = false
-      showDeleteConfirm.value = false
+      loading.value = false
     }
   }
 )
 
 const loadPlans = async () => {
-  if (!props.accountId) return
+  const accountId = props.accountId
+  if (!accountId) return
+  const requestId = ++plansRequestId
   loading.value = true
   try {
-    plans.value = await adminAPI.scheduledTests.listByAccount(props.accountId)
+    const data = await adminAPI.scheduledTests.listByAccount(accountId)
+    if (requestId !== plansRequestId) return
+    plans.value = data
   } catch (error: any) {
+    if (requestId !== plansRequestId) return
     appStore.showError(error?.message || 'Failed to load plans')
   } finally {
-    loading.value = false
+    if (requestId === plansRequestId) loading.value = false
   }
 }
 
@@ -570,7 +673,8 @@ const handleCreate = async () => {
     const maxResults = Number(newPlan.max_results) || 100
     await adminAPI.scheduledTests.create({
       account_id: props.accountId,
-      model_id: newPlan.model_id,
+      model_id: newPlan.test_mode === 'degrade' ? CODEX_DEGRADE_MODEL_ID : newPlan.model_id,
+      test_mode: newPlan.test_mode,
       cron_expression: newPlan.cron_expression,
       enabled: newPlan.enabled,
       max_results: maxResults,
@@ -602,7 +706,8 @@ const handleToggleEnabled = async (plan: ScheduledTestPlan, enabled: boolean) =>
 
 const startEdit = (plan: ScheduledTestPlan) => {
   editingPlanId.value = plan.id
-  editForm.model_id = plan.model_id
+  editForm.test_mode = plan.test_mode === 'degrade' ? 'degrade' : 'default'
+  editForm.model_id = editForm.test_mode === 'degrade' ? CODEX_DEGRADE_MODEL_ID : plan.model_id
   editForm.cron_expression = plan.cron_expression
   editForm.max_results = String(plan.max_results)
   editForm.enabled = plan.enabled
@@ -618,7 +723,8 @@ const handleEdit = async () => {
   updating.value = true
   try {
     const updated = await adminAPI.scheduledTests.update(editingPlanId.value, {
-      model_id: editForm.model_id,
+      model_id: editForm.test_mode === 'degrade' ? CODEX_DEGRADE_MODEL_ID : editForm.model_id,
+      test_mode: editForm.test_mode,
       cron_expression: editForm.cron_expression,
       max_results: Number(editForm.max_results) || 100,
       enabled: editForm.enabled,

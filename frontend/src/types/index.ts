@@ -1612,8 +1612,6 @@ export interface CodexUsageSnapshot {
   codex_degrade_source?: 'active_test' | 'scheduled_test' | 'passive_http'
   codex_degrade_plan_type?: string
   codex_degrade_last_error?: string
-  codex_degrade_alert_event_id?: number
-  codex_degrade_alerted_verdict?: 'ok' | 'degraded'
   codex_safety_buffering_enabled?: boolean
   codex_safety_buffering_faster_model?: string
 }
@@ -2564,10 +2562,13 @@ export interface TotpLogin2FARequest {
 
 // ==================== Scheduled Test Types ====================
 
+export type ScheduledTestMode = 'default' | 'degrade'
+
 export interface ScheduledTestPlan {
   id: number
   account_id: number
   model_id: string
+  test_mode?: ScheduledTestMode
   cron_expression: string
   enabled: boolean
   max_results: number
@@ -2593,6 +2594,7 @@ export interface ScheduledTestResult {
 export interface CreateScheduledTestPlanRequest {
   account_id: number
   model_id: string
+  test_mode?: ScheduledTestMode
   cron_expression: string
   enabled?: boolean
   max_results?: number
@@ -2601,6 +2603,7 @@ export interface CreateScheduledTestPlanRequest {
 
 export interface UpdateScheduledTestPlanRequest {
   model_id?: string
+  test_mode?: ScheduledTestMode
   cron_expression?: string
   enabled?: boolean
   max_results?: number

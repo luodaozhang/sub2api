@@ -262,12 +262,9 @@ func ProvideAccountUsageService(
 
 func ProvideCodexDegradeObserver(
 	accountRepo AccountRepository,
-	opsService *OpsService,
-	emailService *EmailService,
-	settingRepo SettingRepository,
 	openAIGatewayService *OpenAIGatewayService,
 ) *CodexDegradeObserver {
-	observer := NewCodexDegradeObserver(accountRepo, opsService, emailService, settingRepo)
+	observer := NewCodexDegradeObserver(accountRepo)
 	if openAIGatewayService != nil {
 		openAIGatewayService.SetCodexDegradeObserver(observer)
 	}
@@ -675,8 +672,11 @@ func ProvideGeminiCachedContentService(repo GeminiCachedContentRepository, compa
 func ProvideScheduledTestService(
 	planRepo ScheduledTestPlanRepository,
 	resultRepo ScheduledTestResultRepository,
+	accountRepo AccountRepository,
 ) *ScheduledTestService {
-	return NewScheduledTestService(planRepo, resultRepo)
+	svc := NewScheduledTestService(planRepo, resultRepo)
+	svc.SetAccountRepository(accountRepo)
+	return svc
 }
 
 // ProvideScheduledTestRunnerService creates and starts ScheduledTestRunnerService.

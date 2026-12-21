@@ -202,26 +202,6 @@
               }}
             </span>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span
-              v-if="codexDegradeResult.error_recorded"
-              class="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-800/40 dark:text-rose-200"
-            >
-              {{ t('admin.accounts.openai.degradeErrorLogged') }}
-            </span>
-            <span
-              v-if="codexDegradeResult.alert_triggered"
-              class="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-800/40 dark:text-amber-200"
-            >
-              {{ t('admin.accounts.openai.degradeAlertTriggered') }}
-            </span>
-            <span
-              v-if="codexDegradeResult.alert_resolved"
-              class="rounded bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-800/40 dark:text-emerald-200"
-            >
-              {{ t('admin.accounts.openai.degradeAlertResolved') }}
-            </span>
-          </div>
         </div>
         <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] opacity-90">
           <span>safety_buf={{ codexDegradeResult.safety_buffering_enabled ? 'true' : 'missing' }}</span>
@@ -461,9 +441,6 @@ interface CodexDegradeResult {
   model?: string
   source?: string
   checked_at?: string
-  error_recorded?: boolean
-  alert_triggered?: boolean
-  alert_resolved?: boolean
 }
 
 const props = defineProps<{
@@ -1098,10 +1075,7 @@ const handleEvent = (event: {
           typeof d.primary_used_percent === 'string' ? d.primary_used_percent : undefined,
         model: typeof d.model === 'string' ? d.model : undefined,
         source: typeof d.source === 'string' ? d.source : undefined,
-        checked_at: typeof d.checked_at === 'string' ? d.checked_at : undefined,
-        error_recorded: Boolean(d.error_recorded),
-        alert_triggered: Boolean(d.alert_triggered),
-        alert_resolved: Boolean(d.alert_resolved)
+        checked_at: typeof d.checked_at === 'string' ? d.checked_at : undefined
       }
     }
   }

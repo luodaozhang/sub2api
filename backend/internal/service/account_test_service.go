@@ -396,6 +396,15 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 	bindAccountTestPlatform(c, account)
 
+	if normalizeAccountTestMode(mode) == AccountTestModeCodexDegrade {
+		if account.IsShadow() {
+			return s.sendErrorAndEnd(c, "Codex degradation probe is not supported for shadow accounts")
+		}
+		if !account.IsOpenAI() || account.Type != AccountTypeOAuth {
+			return s.sendErrorAndEnd(c, "Codex degradation probe is only supported for OpenAI OAuth accounts")
+		}
+	}
+
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
 	// interactions, but intentionally do not send their placeholder credentials
 	// to an upstream provider.
@@ -3490,15 +3499,19 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
-func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string, modes ...string) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
+	mode := AccountTestModeDefault
+	if len(modes) > 0 {
+		mode = normalizeAccountTestMode(modes[0])
+	}
 
 	w := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(w)
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", mode)
 
 	finishedAt := time.Now()
 	body := w.Body.String()
