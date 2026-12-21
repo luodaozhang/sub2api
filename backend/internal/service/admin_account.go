@@ -154,6 +154,16 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"codex_7d_reset_after_seconds":         {},
 	"codex_7d_window_minutes":              {},
 	"codex_7d_reset_at":                    {},
+	"codex_degrade_verdict":                {},
+	"codex_degrade_checked_at":             {},
+	"codex_degrade_model":                  {},
+	"codex_degrade_source":                 {},
+	"codex_degrade_plan_type":              {},
+	"codex_degrade_last_error":             {},
+	"codex_degrade_alert_event_id":         {},
+	"codex_degrade_alerted_verdict":        {},
+	"codex_safety_buffering_enabled":       {},
+	"codex_safety_buffering_faster_model":  {},
 }
 
 func duplicateAccountExtra(value map[string]any) (map[string]any, error) {

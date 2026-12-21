@@ -58,6 +58,8 @@ var schedulerNeutralExtraKeyPrefixes = []string{
 	"codex_5h_",
 	"codex_7d_",
 	"codex_reset_credit_",
+	"codex_degrade_",
+	"codex_safety_buffering_",
 	"passive_usage_",
 	"upstream_billing_probe",
 	"upstream_billing_rate_sync",

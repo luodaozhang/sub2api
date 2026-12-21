@@ -370,12 +370,14 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageCount := 0
 	var imageOutputSizes []string
 	var trafficCause int
+	finalUpstreamModel := ""
 	trafficTried := false
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
 			actualModel = reqModel
 		}
+		finalUpstreamModel = actualModel
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)
@@ -528,6 +530,16 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if !account.IsShadow() {
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+		}
+		if !isOpenAIResponsesCompactPath(c) && !HasCompactionTriggerInInput(body) {
+			degradeUpstreamModel := strings.TrimSpace(finalUpstreamModel)
+			if degradeUpstreamModel == "" {
+				degradeUpstreamModel = strings.TrimSpace(upstreamPassthroughModel)
+			}
+			if degradeUpstreamModel == "" {
+				degradeUpstreamModel = reqModel
+			}
+			s.observeCodexDegradeFromHTTPHeaders(account, resp.Header, reqModel, degradeUpstreamModel)
 		}
 	} else if account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)

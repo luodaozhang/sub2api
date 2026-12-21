@@ -256,7 +256,10 @@ async function loadHistory() {
       if ((p1 || '') !== (p2 || '')) return false
       const g1 = it.dimensions?.group_id
       const g2 = ev.dimensions?.group_id
-      return (g1 ?? null) === (g2 ?? null)
+      if ((g1 ?? null) !== (g2 ?? null)) return false
+      const a1 = it.dimensions?.account_id
+      const a2 = ev.dimensions?.account_id
+      return (a1 ?? null) === (a2 ?? null)
     })
   } catch (err: any) {
     console.error('[OpsAlertEventsCard] Failed to load alert history', err)
@@ -276,7 +279,7 @@ function durationToUntilRFC3339(duration: string): string {
 
 async function silenceAlert() {
   const ev = selected.value
-  if (!ev) return
+  if (!ev || ev.rule_id <= 0) return
   if (detailActionLoading.value) return
   detailActionLoading.value = true
   try {
@@ -430,7 +433,7 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
               {{ row.description }}
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500 dark:text-gray-400">
-              <span><span class="font-mono">#{{ row.rule_id }}</span> · {{ formatDurationLabel(row) }}</span>
+              <span><span class="font-mono">{{ row.rule_id > 0 ? `#${row.rule_id}` : '-' }}</span> · {{ formatDurationLabel(row) }}</span>
               <span class="inline-flex items-center gap-1">
                 <Icon
                   v-if="row.email_sent"
@@ -504,7 +507,7 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
                 {{ getDimensionString(row, 'platform') || '-' }}
               </td>
               <td class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
-                <span class="font-mono">#{{ row.rule_id }}</span>
+                <span class="font-mono">{{ row.rule_id > 0 ? `#${row.rule_id}` : '-' }}</span>
               </td>
               <td class="min-w-[260px] px-4 py-3 text-xs text-gray-700 dark:text-gray-200">
                 <div class="font-semibold truncate max-w-[360px]">{{ row.title || '-' }}</div>
@@ -592,7 +595,10 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
             </div>
 
             <div class="flex flex-wrap gap-2">
-              <div class="flex items-center gap-2 rounded-lg bg-white px-2 py-1 ring-1 ring-gray-200 dark:bg-dark-800 dark:ring-dark-700">
+              <div
+                v-if="selected.rule_id > 0"
+                class="flex items-center gap-2 rounded-lg bg-white px-2 py-1 ring-1 ring-gray-200 dark:bg-dark-800 dark:ring-dark-700"
+              >
                 <span class="text-[11px] font-bold text-gray-600 dark:text-gray-300">{{ t('admin.ops.alertEvents.detail.silence') }}</span>
                 <Select
                   :model-value="silenceDuration"
@@ -626,8 +632,9 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
             <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900">
               <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.alertEvents.detail.ruleId') }}</div>
               <div class="mt-1 flex flex-wrap items-center gap-2">
-                <div class="font-mono text-sm font-bold text-gray-900 dark:text-white">#{{ selected.rule_id }}</div>
+                <div class="font-mono text-sm font-bold text-gray-900 dark:text-white">{{ selected.rule_id > 0 ? `#${selected.rule_id}` : '-' }}</div>
                 <a
+                  v-if="selected.rule_id > 0"
                   class="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 text-[11px] font-bold text-gray-700 ring-1 ring-gray-200 hover:bg-gray-50 dark:bg-dark-800 dark:text-gray-200 dark:ring-dark-700 dark:hover:bg-dark-700"
                   :href="`/admin/ops?open_alert_rules=1&alert_rule_id=${selected.rule_id}`"
                 >
@@ -636,7 +643,7 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
                 </a>
                 <a
                   class="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 text-[11px] font-bold text-gray-700 ring-1 ring-gray-200 hover:bg-gray-50 dark:bg-dark-800 dark:text-gray-200 dark:ring-dark-700 dark:hover:bg-dark-700"
-                  :href="`/admin/ops?platform=${encodeURIComponent(getDimensionString(selected,'platform')||'')}&group_id=${selected.dimensions?.group_id || ''}&error_type=request&open_error_details=1`"
+                  :href="`/admin/ops?platform=${encodeURIComponent(getDimensionString(selected,'platform')||'')}&group_id=${selected.dimensions?.group_id || ''}&error_type=${selected.rule_id > 0 ? 'request' : 'upstream'}&open_error_details=1`"
                 >
                   <Icon name="externalLink" size="xs" />
                   {{ t('admin.ops.alertEvents.detail.viewLogs') }}
@@ -647,6 +654,8 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
               <div class="text-xs font-bold uppercase tracking-wider text-gray-400">{{ t('admin.ops.alertEvents.detail.dimensions') }}</div>
               <div class="mt-1 text-sm text-gray-900 dark:text-white">
                 <div v-if="getDimensionString(selected, 'platform')">platform={{ getDimensionString(selected, 'platform') }}</div>
+                <div v-if="selected.dimensions?.account_id">account_id={{ selected.dimensions.account_id }}</div>
+                <div v-if="getDimensionString(selected, 'account_name')">account={{ getDimensionString(selected, 'account_name') }}</div>
                 <div v-if="selected.dimensions?.group_id">group_id={{ selected.dimensions.group_id }}</div>
                 <div v-if="getDimensionString(selected, 'region')">region={{ getDimensionString(selected, 'region') }}</div>
               </div>

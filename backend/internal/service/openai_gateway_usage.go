@@ -1307,6 +1307,32 @@ func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.C
 	}
 }
 
+func (s *OpenAIGatewayService) SetCodexDegradeObserver(observer *CodexDegradeObserver) {
+	if s != nil {
+		s.codexDegradeObserver = observer
+	}
+}
+
+// observeCodexDegradeFromHTTPHeaders passively observes Codex degradation
+// headers on real HTTP /responses 200 responses for OpenAI OAuth non-shadow
+// accounts. Never called on WebSocket 101 handshakes or non-/responses routes.
+func (s *OpenAIGatewayService) observeCodexDegradeFromHTTPHeaders(
+	account *Account,
+	headers http.Header,
+	requestedModel string,
+	upstreamModel string,
+) {
+	if s == nil || s.codexDegradeObserver == nil || account == nil || headers == nil {
+		return
+	}
+	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth || account.IsShadow() {
+		return
+	}
+	if obs, ok := EvaluateOpenAICodexDegradeHeaders(headers, requestedModel, upstreamModel, CodexDegradeSourcePassiveHTTP, time.Now()); ok {
+		s.codexDegradeObserver.ObserveAsync(account, obs)
+	}
+}
+
 func cloneImageSizeBreakdown(input map[string]int) map[string]int {
 	if len(input) == 0 {
 		return nil

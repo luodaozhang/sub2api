@@ -1431,6 +1431,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
+			if !isOpenAIResponsesCompactPath(c) && !HasCompactionTriggerInInput(body) {
+				s.observeCodexDegradeFromHTTPHeaders(account, resp.Header, originalModel, upstreamModel)
+			}
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}

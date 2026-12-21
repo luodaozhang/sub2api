@@ -284,15 +284,31 @@
                 </span>
               </div>
               <div
-                v-if="getOpenAICompactMeta(row)"
-                :class="[
-                  'inline-flex items-center gap-1.5 pl-0.5 text-[11px] font-medium leading-4',
-                  getOpenAICompactMeta(row)?.className
-                ]"
-                :title="getOpenAICompactTitle(row)"
+                v-if="getOpenAICompactMeta(row) || getOpenAICodexDegradeMeta(row)"
+                class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-0.5"
               >
-                <span :class="['h-1.5 w-1.5 rounded-full', getOpenAICompactMeta(row)?.dotClass]" />
-                <span>{{ getOpenAICompactMeta(row)?.label }}</span>
+                <div
+                  v-if="getOpenAICompactMeta(row)"
+                  :class="[
+                    'inline-flex items-center gap-1.5 text-[11px] font-medium leading-4',
+                    getOpenAICompactMeta(row)?.className
+                  ]"
+                  :title="getOpenAICompactTitle(row)"
+                >
+                  <span :class="['h-1.5 w-1.5 rounded-full', getOpenAICompactMeta(row)?.dotClass]" />
+                  <span>{{ getOpenAICompactMeta(row)?.label }}</span>
+                </div>
+                <div
+                  v-if="getOpenAICodexDegradeMeta(row)"
+                  :class="[
+                    'inline-flex items-center gap-1.5 text-[11px] font-medium leading-4',
+                    getOpenAICodexDegradeMeta(row)?.className
+                  ]"
+                  :title="getOpenAICodexDegradeTitle(row)"
+                >
+                  <span :class="['h-1.5 w-1.5 rounded-full', getOpenAICodexDegradeMeta(row)?.dotClass]" />
+                  <span>{{ getOpenAICodexDegradeMeta(row)?.label }}</span>
+                </div>
               </div>
             </div>
           </template>
@@ -470,7 +486,7 @@
     <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
-    <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
+    <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" @tested="reload" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
     <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" />
@@ -1855,6 +1871,46 @@ function getOpenAICompactTitle(row: any): string {
   return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(new Date(checkedAt))}`
 }
 
+function getOpenAICodexDegradeMeta(row: any): { label: string; className: string; dotClass: string } | null {
+  if (row.platform !== 'openai' || row.type !== 'oauth' || row.parent_account_id) return null
+  const extra = row.extra as Record<string, unknown> | undefined
+  const verdict = typeof extra?.codex_degrade_verdict === 'string' ? extra.codex_degrade_verdict : ''
+  if (verdict === 'ok') {
+    return {
+      label: t('admin.accounts.openai.degradeFull'),
+      className: 'text-emerald-600 dark:text-emerald-300',
+      dotClass: 'bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.14)]'
+    }
+  }
+  if (verdict === 'degraded') {
+    return {
+      label: t('admin.accounts.openai.degradeDegraded'),
+      className: 'text-rose-600 dark:text-rose-300',
+      dotClass: 'bg-rose-500 shadow-[0_0_0_2px_rgba(244,63,94,0.14)]'
+    }
+  }
+  return null
+}
+
+function getOpenAICodexDegradeTitle(row: any): string {
+  const extra = row.extra as Record<string, unknown> | undefined
+  const label = getOpenAICodexDegradeMeta(row)?.label || ''
+  const parts: string[] = [label]
+  if (typeof extra?.codex_degrade_model === 'string' && extra.codex_degrade_model) {
+    parts.push(`model=${extra.codex_degrade_model}`)
+  }
+  if (typeof extra?.codex_safety_buffering_faster_model === 'string' && extra.codex_safety_buffering_faster_model) {
+    parts.push(`faster=${extra.codex_safety_buffering_faster_model}`)
+  }
+  if (typeof extra?.codex_degrade_source === 'string' && extra.codex_degrade_source) {
+    parts.push(`source=${extra.codex_degrade_source}`)
+  }
+  if (typeof extra?.codex_degrade_checked_at === 'string' && extra.codex_degrade_checked_at) {
+    parts.push(`${t('admin.accounts.openai.degradeLastChecked')}: ${formatDateTime(new Date(extra.codex_degrade_checked_at))}`)
+  }
+  return parts.join(' | ')
+}
+
 function getAntigravityTierClass(row: any): string {
   const tier = getAntigravityTierFromRow(row)
   switch (tier) {
@@ -2436,7 +2492,16 @@ const handleSchedule = async (a: Account) => {
   showSchedulePanel.value = true
   try {
     const models = await adminAPI.accounts.getAvailableModels(a.id)
-    scheduleModelOptions.value = models.map((m: ClaudeModel) => ({ value: m.id, label: m.display_name || m.id }))
+    const opts = models.map((m: ClaudeModel) => ({ value: m.id, label: m.display_name || m.id }))
+    if (
+      a.platform === 'openai' &&
+      a.type === 'oauth' &&
+      !a.parent_account_id &&
+      !opts.some((m) => m.value === 'gpt-6.3-astra')
+    ) {
+      opts.unshift({ value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' })
+    }
+    scheduleModelOptions.value = opts
   } catch {
     scheduleModelOptions.value = []
   }

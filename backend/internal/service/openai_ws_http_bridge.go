@@ -1039,6 +1039,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				firstTokenMsValue,
 				clientDisconnected,
 			)
+			if eventType != "response.failed" && upstreamTerminalEvent == "" && !HasCompactionTriggerInInput(body) {
+				s.observeCodexDegradeFromHTTPHeaders(account, resp.Header, originalModel, mappedModel)
+			}
 			return resultWithUsage(), nil
 		}
 	}

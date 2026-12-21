@@ -79,6 +79,12 @@
           :options="openAITestModeOptions"
           :disabled="status === 'connecting'"
         />
+        <p
+          v-if="testMode === 'degrade'"
+          class="text-xs text-gray-500 dark:text-gray-400"
+        >
+          {{ t('admin.accounts.openai.testModeDegradeHint') }}
+        </p>
       </div>
 
       <div v-if="supportsPromptInput" class="space-y-1.5">
@@ -168,6 +174,62 @@
           />
         </div>
         <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.grok.audioUploadHint') }}</p>
+      </div>
+
+      <!-- Codex Degradation Verdict Card -->
+      <div
+        v-if="codexDegradeResult"
+        :class="[
+          'rounded-xl border px-3.5 py-2.5 text-xs',
+          codexDegradeResult.verdict === 'ok'
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-900/20 dark:text-emerald-200'
+            : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/60 dark:bg-rose-900/20 dark:text-rose-200'
+        ]"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 font-semibold">
+            <span
+              :class="[
+                'h-2 w-2 rounded-full',
+                codexDegradeResult.verdict === 'ok' ? 'bg-emerald-500' : 'bg-rose-500'
+              ]"
+            />
+            <span>
+              {{
+                codexDegradeResult.verdict === 'ok'
+                  ? t('admin.accounts.openai.degradeBannerOkTitle')
+                  : t('admin.accounts.openai.degradeBannerDegradedTitle')
+              }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span
+              v-if="codexDegradeResult.error_recorded"
+              class="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-800/40 dark:text-rose-200"
+            >
+              {{ t('admin.accounts.openai.degradeErrorLogged') }}
+            </span>
+            <span
+              v-if="codexDegradeResult.alert_triggered"
+              class="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-800/40 dark:text-amber-200"
+            >
+              {{ t('admin.accounts.openai.degradeAlertTriggered') }}
+            </span>
+            <span
+              v-if="codexDegradeResult.alert_resolved"
+              class="rounded bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-800/40 dark:text-emerald-200"
+            >
+              {{ t('admin.accounts.openai.degradeAlertResolved') }}
+            </span>
+          </div>
+        </div>
+        <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] opacity-90">
+          <span>safety_buf={{ codexDegradeResult.safety_buffering_enabled ? 'true' : 'missing' }}</span>
+          <span v-if="codexDegradeResult.model">model={{ codexDegradeResult.model }}</span>
+          <span v-if="codexDegradeResult.faster_model">faster={{ codexDegradeResult.faster_model }}</span>
+          <span v-if="codexDegradeResult.plan_type">plan={{ codexDegradeResult.plan_type }}</span>
+          <span v-if="codexDegradeResult.primary_used_percent">7d={{ codexDegradeResult.primary_used_percent }}%</span>
+        </div>
       </div>
 
       <!-- Terminal Output -->
@@ -390,6 +452,20 @@ interface PreviewMedia {
   mimeType?: string
 }
 
+interface CodexDegradeResult {
+  verdict: 'ok' | 'degraded'
+  safety_buffering_enabled: boolean
+  faster_model?: string
+  plan_type?: string
+  primary_used_percent?: string
+  model?: string
+  source?: string
+  checked_at?: string
+  error_recorded?: boolean
+  alert_triggered?: boolean
+  alert_resolved?: boolean
+}
+
 const props = defineProps<{
   show: boolean
   account: Account | null
@@ -397,6 +473,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void
+  (e: 'tested'): void
 }>()
 
 const terminalRef = ref<HTMLElement | null>(null)
@@ -404,6 +481,7 @@ const status = ref<'idle' | 'connecting' | 'success' | 'error'>('idle')
 const outputLines = ref<OutputLine[]>([])
 const streamingContent = ref('')
 const errorMessage = ref('')
+const codexDegradeResult = ref<CodexDegradeResult | null>(null)
 const availableModels = ref<ClaudeModel[]>([])
 const selectedModelId = ref('')
 const testPrompt = ref('')
@@ -413,7 +491,7 @@ const generatedImages = ref<PreviewMedia[]>([])
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
 const previewImageUrl = ref('')
-const testMode = ref<'default' | 'compact'>('default')
+const testMode = ref<'default' | 'compact' | 'degrade'>('default')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const uploadImageDataURL = ref('')
 const uploadImagePreview = ref('')
@@ -423,11 +501,23 @@ const uploadAudioName = ref('')
 const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
+const isOpenAIOAuthAccount = computed(
+  () =>
+    props.account?.platform === 'openai' &&
+    props.account?.type === 'oauth' &&
+    !props.account?.parent_account_id
+)
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
-const openAITestModeOptions = computed(() => [
-  { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
-  { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
-])
+const openAITestModeOptions = computed(() => {
+  const options = [
+    { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
+    { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
+  ]
+  if (isOpenAIOAuthAccount.value) {
+    options.push({ value: 'degrade', label: t('admin.accounts.openai.testModeDegrade') })
+  }
+  return options
+})
 const grokTestModeOptions = computed(() => [
   { value: 'text', label: t('admin.accounts.grok.testModeText') },
   { value: 'image', label: t('admin.accounts.grok.testModeImage') },
@@ -446,6 +536,7 @@ const supportsGeminiImageTest = computed(() => {
 })
 
 const supportsOpenAIImageTest = computed(() => {
+  if (testMode.value === 'degrade') return false
   const modelID = selectedModelId.value.toLowerCase()
   if (!modelID.startsWith('gpt-image-')) return false
   return props.account?.platform === 'openai'
@@ -482,7 +573,27 @@ const showModelSelect = computed(() => {
   return grokTestMode.value === 'text' || grokTestMode.value === 'image' || grokTestMode.value === 'video'
 })
 
+const CODEX_DEGRADE_DEFAULT_MODEL = 'gpt-6.3-astra'
+const isCodexDegradeFlagshipModel = (id: string) => {
+  const lower = id.trim().toLowerCase()
+  return lower === CODEX_DEGRADE_DEFAULT_MODEL || lower.startsWith(`${CODEX_DEGRADE_DEFAULT_MODEL}-`)
+}
+
 const modelOptionsForMode = computed(() => {
+  if (isOpenAIAccount.value && testMode.value === 'degrade') {
+    const flagshipModels = availableModels.value.filter((m) => isCodexDegradeFlagshipModel(m.id))
+    const hasDefault = flagshipModels.some((m) => m.id === CODEX_DEGRADE_DEFAULT_MODEL)
+    if (hasDefault) return flagshipModels
+    return [
+      {
+        id: CODEX_DEGRADE_DEFAULT_MODEL,
+        display_name: 'GPT-6.3 Astra',
+        type: 'model',
+        created_at: ''
+      } as ClaudeModel,
+      ...flagshipModels
+    ]
+  }
   if (!isGrokAccount.value) return availableModels.value
   if (grokTestMode.value === 'image') {
     return availableModels.value.filter((m) => isGrokImageModel(m.id))
@@ -669,6 +780,9 @@ const testModeSummary = computed(() => {
         return t('admin.accounts.grok.textTestMode')
     }
   }
+  if (isOpenAIAccount.value && testMode.value === 'degrade') {
+    return t('admin.accounts.openai.degradeTestMode')
+  }
   if (supportsImageTest.value) return t('admin.accounts.imageTestMode')
   return t('admin.accounts.testPrompt')
 })
@@ -752,6 +866,18 @@ watch(
   }
 )
 
+watch(testMode, (newMode) => {
+  if (!isOpenAIAccount.value) return
+  if (newMode === 'degrade') {
+    selectedModelId.value = CODEX_DEGRADE_DEFAULT_MODEL
+    return
+  }
+  const opts = modelOptionsForMode.value
+  if (opts.length > 0 && !opts.some((m) => m.id === selectedModelId.value)) {
+    selectedModelId.value = opts[0].id
+  }
+})
+
 watch(grokTestMode, () => {
   if (!isGrokAccount.value) return
   testPrompt.value = ''
@@ -770,8 +896,10 @@ const loadAvailableModels = async () => {
     availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
-    // Default selection by platform
-    if (availableModels.value.length > 0) {
+    // Default selection by platform (preserve explicit degrade probe selection if user switched early)
+    if (isOpenAIAccount.value && testMode.value === 'degrade') {
+      selectedModelId.value = CODEX_DEGRADE_DEFAULT_MODEL
+    } else if (availableModels.value.length > 0) {
       if (props.account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
@@ -795,6 +923,7 @@ const resetState = () => {
   outputLines.value = []
   streamingContent.value = ''
   errorMessage.value = ''
+  codexDegradeResult.value = null
   generatedImages.value = []
   generatedAudios.value = []
   generatedVideos.value = []
@@ -942,6 +1071,9 @@ const handleEvent = (event: {
   type: string
   text?: string
   model?: string
+  status?: string
+  code?: string
+  data?: unknown
   success?: boolean
   error?: string
   image_url?: string
@@ -949,6 +1081,30 @@ const handleEvent = (event: {
   video_url?: string
   mime_type?: string
 }) => {
+  const applyCodexDegradeEvent = () => {
+    if (
+      (event.code === 'codex_degrade_ok' || event.code === 'codex_degrade_detected') &&
+      event.data &&
+      typeof event.data === 'object'
+    ) {
+      const d = event.data as Record<string, unknown>
+      const verdict = d.verdict === 'ok' ? 'ok' : 'degraded'
+      codexDegradeResult.value = {
+        verdict,
+        safety_buffering_enabled: Boolean(d.safety_buffering_enabled),
+        faster_model: typeof d.faster_model === 'string' ? d.faster_model : undefined,
+        plan_type: typeof d.plan_type === 'string' ? d.plan_type : undefined,
+        primary_used_percent:
+          typeof d.primary_used_percent === 'string' ? d.primary_used_percent : undefined,
+        model: typeof d.model === 'string' ? d.model : undefined,
+        source: typeof d.source === 'string' ? d.source : undefined,
+        checked_at: typeof d.checked_at === 'string' ? d.checked_at : undefined,
+        error_recorded: Boolean(d.error_recorded),
+        alert_triggered: Boolean(d.alert_triggered),
+        alert_resolved: Boolean(d.alert_resolved)
+      }
+    }
+  }
   switch (event.type) {
     case 'test_start':
       addLine(t('admin.accounts.connectedToApi'), 'text-green-400')
@@ -1017,12 +1173,21 @@ const handleEvent = (event: {
       break
 
     case 'status':
+      applyCodexDegradeEvent()
       if (event.text) {
-        addLine(event.text, 'text-cyan-300')
+        addLine(
+          event.text,
+          event.code === 'codex_degrade_detected'
+            ? 'text-rose-400'
+            : event.code === 'codex_degrade_ok'
+              ? 'text-emerald-400'
+              : 'text-cyan-300'
+        )
       }
       break
 
     case 'test_complete':
+      applyCodexDegradeEvent()
       // Move streaming content to output lines
       if (streamingContent.value) {
         addLine(streamingContent.value, 'text-green-300')
@@ -1034,6 +1199,7 @@ const handleEvent = (event: {
         status.value = 'error'
         errorMessage.value = event.error || t('admin.accounts.testFailed')
       }
+      emit('tested')
       break
 
     case 'error':
@@ -1043,6 +1209,7 @@ const handleEvent = (event: {
         addLine(streamingContent.value, 'text-green-300')
         streamingContent.value = ''
       }
+      emit('tested')
       break
   }
 }
